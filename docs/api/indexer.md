@@ -153,14 +153,34 @@ with `indices=None`. FP8 and INT8 H32/H64 accept optional IDs and always schedul
 Metadata is opaque; do not construct or modify its internal format.
 
 On M890, metadata generated with MXFP4 DSA indices schedules consecutive
-request runs together. The returned int32 tensor has shape
-`[num_sms * tb_per_cu + 1, 2]` with five CTAs per CU for H32 and three for H64.
-Its shape is independent of the number of query rows. The logits kernel
-reconstructs Q blocks from the request indices and context lengths.
-The implementation uses a fixed capacity of 128
-query/head rows (four queries for H32, two for H64), masks incomplete blocks,
-and reuses KV data across query blocks of a run. Use a unique ID per query for
-independent per-query scheduling in weighted MXFP4.
+request runs together. The returned int32 tensor has two columns. Allocate
+reusable buffers from its actual shape and regenerate metadata when the
+query count, page size or CU budget changes. Use the same library version
+and configuration for metadata generation and compute.
+
+On the 39-CU M890P, H32/page32 uses 196 metadata rows, H32/page64 uses
+235 and H64 uses 118. H32/page128 uses 196 rows by default. At Q256, Q512
+and Q1024 it emits both a seven-worker schedule and an independent
+five-worker schedule (470 rows total). At both Q2048 and Q4096 it emits
+a six-worker schedule and a five-worker schedule (431 rows total).
+
+For H32/page128, the five-worker schedule uses two Q stages and BF16 head
+reduction. It also handles tables below 65536 tokens of capacity. At Q256,
+Q512 and Q1024 it is selected when the physical pool has at least half as
+many pages as the expanded table has entries. This allocation-based hint
+favors singleton requests and stays fixed during graph replay.
+
+The six- and seven-worker paths use one Q stage, FP32 head reduction and
+BF16 output. Q4096 always uses four KV stages. Q2048 uses four at table
+capacities of at least 131072 tokens. The remaining cases use three KV
+stages. In the three-stage path, both compute groups share one 128-token
+page and mask stores at each query's live context length.
+
+The logits kernel reconstructs Q blocks from request indices and context
+lengths. Each block holds 128 query/head rows (four queries for H32, two
+for H64). It masks incomplete blocks and may reuse KV data across blocks
+of a run. Use a unique ID per query for independent per-query scheduling
+in weighted MXFP4.
 
 ### Request indices and MTP / ragged integration
 
@@ -371,6 +391,12 @@ the physical K/scales allocation to cover every selected full block; retain
 the actual valid window bounds so tail tokens remain masked.
 
 ### Paged request mapping and cache layout
+
+On the 39-CU M890P, paged MXFP4 with 128-token pages and 8-token sparse
+blocks uses two KV stages through Q128. For Q129–255 it also uses two
+stages when the physical cache contains at most 512 pages per query on
+average. Q256 and above, and larger pools at Q129–255, use three stages.
+This choice uses allocation sizes and remains fixed during graph replay.
 
 Paged sparse metadata takes contiguous `context_lens: int32[Q]` or
 `int32[Q,1]`, contiguous `indices: int32[Q]`, and
