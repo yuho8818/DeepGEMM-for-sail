@@ -128,12 +128,11 @@ __global__ __launch_bounds__(128, 8) void {}(deep_gemm::mhc::Args args) {{
 }}
 )", kernel_name(c, args.kernel_args.shared_expert != nullptr), spec);
         }
-        if (uses_mega_mhc_decode_tm64(c)) {
+        if (c.single && c.local && c.compact_k && c.shifted && c.tile_m == 64 && c.task_splits == 1 && !c.fn_bf16) {
             const auto spec = fmt::format(
-                "ppu_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{},{}>",
+                "ppu_mega_mhc_decode_tm64_device<{},{},{},{},{},{},{},{},{}>",
                 c.hidden, c.splits, c.iterations, c.tail_rows,
-                c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4,
-                c.shared_fp8_sglang_compat);
+                c.store_bf16, c.store_fp8, c.shared_sf_block_m, c.per_token_fp8, c.store_fp4);
             return fmt::format(R"(
 #include <deep_gemm/impls/ppu_mega_mhc_tc01.cuh>
 extern "C"
@@ -205,8 +204,6 @@ static PreparedMegaMhc prepare_mega_mhc(MegaMhcRuntime::Args args, int num_sms,
             args.launch_args.grid_dim.x * args.launch_args.grid_dim.y;
     }
     if (args.config.local && !args.cooperative && args.config.phase == MegaMhcPhase::Main) {
-        DG_HOST_ASSERT(!args.config.shared_fp8_sglang_compat &&
-                       "shared_fp8_sglang_compat requires a resident cooperative TileM=64 launch");
         if (args.config.decode_k_warps > 0 || (args.config.compact_k && args.config.tile_m == 64)) {
             args.config.decode_k_warps = 0;
             args.config.tile_m = 32;
@@ -305,7 +302,8 @@ static bool use_phase_barrier(const MegaMhcConfig& c) {
 
 // A captured graph retains the allocation used during capture. Calls and graph
 // replays sharing a capture stream must remain serialized on that stream.
-static int* mega_mhc_counters(int64_t count, int64_t phase_splits, const torch::TensorOptions& options) {
+static int* mega_mhc_counters(int64_t count, int64_t base_reserve, int64_t phase_splits,
+                              const torch::TensorOptions& options) {
     const auto stream = at::cuda::getCurrentCUDAStream();
     constexpr int64_t kMaxPhaseSplits = 256;
     constexpr int64_t kDefaultCap = 64;
@@ -321,7 +319,7 @@ static int* mega_mhc_counters(int64_t count, int64_t phase_splits, const torch::
             pool.push_back(torch::zeros({kMaxPhaseSplits, cap}, options.dtype(torch::kInt64)));
         }
         auto& base_bufs = counters[stream];
-        const int64_t need_base = phase_splits == 0 ? std::max(count, kDefaultCap) : kDefaultCap;
+        const int64_t need_base = std::max(std::max(phase_splits == 0 ? count : int64_t(0), base_reserve), kDefaultCap);
         if (base_bufs.empty() || base_bufs.back().numel() < need_base) {
             const int64_t cap = base_bufs.empty() ? need_base : std::max(need_base, 2 * base_bufs.back().numel());
             base_bufs.push_back(torch::zeros({cap}, options.dtype(torch::kInt)));
@@ -380,7 +378,8 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
                                        prop->cooperativeLaunch);
         const int64_t phase_splits = use_phase_barrier(main_k.args.config)
             ? int64_t(main_k.args.config.splits) : 0LL;
-        main_k.args.kernel_args.counters = mega_mhc_counters(plan.num_counters, phase_splits, options);
+        const int64_t base_reserve = ceil_div<int64_t>(kernel_args.tokens, 32) + 4;
+        main_k.args.kernel_args.counters = mega_mhc_counters(plan.num_counters, base_reserve, phase_splits, options);
         if (main_k.args.config.fn_bf16) {
             auto fn_args = args;
             fn_args.config.phase = MegaMhcPhase::FnBf16;
@@ -395,7 +394,7 @@ static void run_mega_mhc(const MegaMhcPlan& plan, mhc::Args kernel_args,
             kernels[num_kernels++] = prepare_mega_mhc(fin_args, num_sms, prop->multiProcessorCount, false);
         }
     } else {
-        args.kernel_args.counters = mega_mhc_counters(plan.num_counters, 0LL, options);
+        args.kernel_args.counters = mega_mhc_counters(plan.num_counters, plan.num_counters, 0LL, options);
         args.config.phase = MegaMhcPhase::Pre;
         args.launch_args = plan.pre_launch;
         kernels[num_kernels++] = prepare_mega_mhc(args, num_sms, prop->multiProcessorCount, false);

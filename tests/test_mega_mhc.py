@@ -271,7 +271,6 @@ def check_interface(hidden=5120, mode='shifted'):
             raise AssertionError(name + ' was accepted')
 
     arguments = dict(inputs, **outputs)
-    rejects('shared_fp8_compat_missing_outputs', dict(arguments, shared_fp8_sglang_compat=True))
     rejects('required_output', {k: v for k, v in arguments.items() if k != 'y_bf16'})
     rejects('output_dtype', dict(arguments, y_bf16=outputs['y_bf16'].float()))
     rejects('output_alias', dict(arguments, y_bf16=inputs['x']))
@@ -314,8 +313,9 @@ def check_graph(warmup=False, mode='shifted', *, tokens=None, hidden=None):
     else:
         token_counts = (tokens,)
     growth_tokens = max(8192 if mode == 'normal' else 257, 2 * max(token_counts))
+    cross_path_cases = (1952, 128, 32) if (mode == 'shifted' and tokens is None) else ()
     if warmup:
-        for num_tokens in (*token_counts, growth_tokens):
+        for num_tokens in (*token_counts, growth_tokens, *((4096, *cross_path_cases) if cross_path_cases else ())):
             check(num_tokens, hidden, benchmark=False, check_accuracy=False, mode=mode)
         return
     cases = []
@@ -354,6 +354,35 @@ def check_graph(warmup=False, mode='shifted', *, tokens=None, hidden=None):
             for name, value in logical_outputs(outputs).items():
                 assert torch.isfinite(value).all(), name
                 assert calc_diff(value, reference[name]) < 5e-5, (seed, name)
+    if cross_path_cases:
+        for num_tokens in cross_path_cases:
+            pre_in, pre_out, _ = make_case(num_tokens, hidden, mode=mode)
+            deep_gemm.mega_mhc(**pre_in, **pre_out)
+        torch.cuda.synchronize()
+        cross_stream = torch.cuda.Stream()
+        warm_in, warm_out, _ = make_case(4096, hidden, mode=mode)
+        cross_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(cross_stream):
+            deep_gemm.mega_mhc(**warm_in, **warm_out)
+        cross_stream.synchronize()
+        cross_graphs = []
+        for num_tokens in cross_path_cases:
+            c_in, c_out, _ = make_case(num_tokens, hidden, seed=2029, mode=mode)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=cross_stream):
+                deep_gemm.mega_mhc(**c_in, **c_out)
+            cross_graphs.append((num_tokens, c_in, c_out, graph))
+        for num_tokens, c_in, c_out, graph in cross_graphs:
+            reference = mhc_reference(**c_in)
+            for value in logical_outputs(c_out).values():
+                value.zero_()
+            cross_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(cross_stream):
+                graph.replay()
+            cross_stream.synchronize()
+            for name, value in logical_outputs(c_out).items():
+                assert torch.isfinite(value).all(), (num_tokens, name)
+                assert calc_diff(value, reference[name]) < 5e-5, (num_tokens, name)
 
 
 @torch.no_grad()
@@ -480,65 +509,6 @@ def test_shared_expert_graph():
                                        expected.contiguous().view(torch.uint8)), (tokens, layout, name)
 
 
-@torch.no_grad()
-def check_shared_fp8_sglang_compat(*, use_sglang=False):
-    if torch.cuda.get_device_capability() != (8, 9):
-        raise RuntimeError('Shared FP8 compatibility requires PPU 1.5')
-
-    if use_sglang:
-        from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
-
-    unsupported_inputs, unsupported_outputs, _ = make_case(tokens=32, sf_layout='token_fp4')
-    try:
-        deep_gemm.mega_mhc(**unsupported_inputs, **unsupported_outputs, shared_fp8_sglang_compat=True)
-    except RuntimeError as error:
-        assert 'shifted TileM=64' in str(error), error
-    else:
-        raise AssertionError('Shared FP8 compatibility accepted a non-TileM=64 plan')
-
-    for tokens in (191, 192, 256):
-        inputs, legacy, _ = make_case(tokens=tokens, sf_layout='token_fp4')
-        _, candidate, _ = make_case(tokens=tokens, sf_layout='token_fp4')
-        weight = inputs['rmsnorm_weight']
-        original_weight = weight.clone()
-
-        def run():
-            deep_gemm.mega_mhc(**inputs, **legacy)
-            deep_gemm.mega_mhc(**inputs, **candidate, shared_fp8_sglang_compat=True)
-
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            run()
-            stream.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                run()
-        for factor in (1.0, 1e-6, 0.0, 1.0):
-            weight.copy_((original_weight.float() * factor).bfloat16())
-            for invoke in (run, graph.replay):
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    invoke()
-                stream.synchronize()
-                for name, expected in logical_outputs(legacy).items():
-                    if name not in ('y_fp8', 'y_token_sf'):
-                        assert_bitwise_equal(candidate[name], expected, name)
-
-                q_ref = torch.empty_like(candidate['y_fp8'])
-                scale_ref = torch.empty_like(candidate['y_token_sf'])
-                if use_sglang:
-                    sglang_per_token_quant_fp8(
-                        legacy['y_bf16'], dtype=torch.float8_e4m3fn, output_q=q_ref, output_s=scale_ref)
-                else:
-                    values = legacy['y_bf16'].float()
-                    scale_ref = values.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)
-                    inverse = torch.where(scale_ref == 0, 0.0, 1.0 / scale_ref)
-                    q_ref = (values * inverse).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                assert_bitwise_equal(candidate['y_token_sf'], scale_ref, 'shared FP8 scale')
-                assert_bitwise_equal(candidate['y_fp8'], q_ref, 'shared FP8 bytes')
-
-
 def test_mega_mhc(benchmark=False, sf_layout=None, store_bf16=True, mode=None):
     arch = torch.cuda.get_device_capability()
     if mode in (None, 'shifted') and sf_layout in (None, 'bf16'):
@@ -571,21 +541,13 @@ if __name__ == '__main__':
     parser.add_argument('--sf-layout', choices=('bf16', 'col', 'extra', 'token', 'fp4', 'token_fp4'))
     parser.add_argument('--store-bf16', type=int, choices=(0, 1), default=1)
     parser.add_argument('--benchmark', action='store_true', help='Run the shared kernel benchmark after correctness checks')
-    parser.add_argument('--shared-fp8-compat-only', action='store_true',
-                        help='Check opt-in Shared FP8 output on M890P in eager and Graph replay')
-    parser.add_argument('--compare-sglang', action='store_true',
-                        help='Use the installed SGLang standalone quantizer for the compatibility check')
     args = parser.parse_args()
     if args.tokens is None and (args.hidden is not None or args.sinkhorn_iters is not None):
         parser.error('Case options require --tokens')
     if not args.store_bf16 and args.sf_layout in (None, 'bf16'):
         parser.error('--store-bf16=0 requires an FP8 --sf-layout')
     print('device', torch.cuda.get_device_name(), 'visible', torch.cuda.device_count(), flush=True)
-    if args.compare_sglang and not args.shared_fp8_compat_only:
-        parser.error('--compare-sglang requires --shared-fp8-compat-only')
-    if args.shared_fp8_compat_only:
-        check_shared_fp8_sglang_compat(use_sglang=args.compare_sglang)
-    elif args.tokens is None:
+    if args.tokens is None:
         test_mega_mhc(benchmark=args.benchmark, sf_layout=args.sf_layout, store_bf16=args.store_bf16, mode=args.mode)
     else:
         mode = args.mode or 'shifted'
