@@ -289,6 +289,7 @@ public:
             per_kernel_flags = " -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
                                " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=true";
             const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
+            const bool is_paged_sparse_q2_p128 = name == "attention_sparse_mqa_logits_fp4_q2_p128";
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                 (name.find("fp8_deep_gemm") != std::string::npos) ||
@@ -311,12 +312,15 @@ public:
                                     " -Xllvm -ppu-adjust-tsm-valu-war=13";
                 if (!is_blockwise_scatter)
                     per_kernel_flags += " -Xllvm -ppu-reassign-subregs=true";
-                per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true"
-                                    " -Xllvm -ppu-pref-mma-reuse=true";
+                per_kernel_flags += " -Xllvm -ppu-pref-fma-reuse=true";
+                // The Q2 kernel mixes FP4 dot products with BF16 TC02 reduction.
+                if (!is_paged_sparse_q2_p128)
+                    per_kernel_flags += " -Xllvm -ppu-pref-mma-reuse=true";
             }
             if (name == "attention_mqa_logits_fp4" ||
                 name == "attention_paged_mqa_logits_fp4_grouped" ||
-                name == "attention_paged_mqa_logits_fp4_physical_union") {
+                name == "attention_paged_mqa_logits_fp4_physical_union" ||
+                is_paged_sparse_q2_p128) {
                 per_kernel_flags += " -Xllvm -ppu-force-vregrr=true";
             }
             if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
@@ -418,6 +422,7 @@ public:
                 });
 
                 const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
+                const bool is_paged_sparse_q2_p128 = name == "attention_sparse_mqa_logits_fp4_q2_p128";
                 const bool use_warp_interleaving =
                     (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                     (name.find("fp8_deep_gemm") != std::string::npos) ||
@@ -442,8 +447,9 @@ public:
                         opts_insert({"--ppu-tuning-options=-ppu-reassign-subregs=true"});
                     opts_insert({
                         "--ppu-tuning-options=-ppu-pref-fma-reuse=true",
-                        "--ppu-tuning-options=-ppu-pref-mma-reuse=true",
                     });
+                    if (!is_paged_sparse_q2_p128)
+                        opts_insert({"--ppu-tuning-options=-ppu-pref-mma-reuse=true"});
                 }
                 if (name.find("w4a16") != std::string::npos || name.find("w4a8_nvfp4") != std::string::npos) {
                     opts_insert({
