@@ -50,7 +50,7 @@ public:
             ? "deep_gemm::q_b_detail::TailKernel2"
             : "deep_gemm::q_b_detail::TailKernel4";
         auto code = args.prefetch_next
-            ? Base::generate_impl(args.base, tail_kernel_name)
+            ? Base::generate_impl(args.base, "deep_gemm/impls/int8_densegemm_cutlass3.cuh", tail_kernel_name)
             : Base::generate_impl(args.base);
         const auto start = code.find("using CollectiveEpilogue = ");
         const auto end = code.find("\n\nusing TileScheduler", start);

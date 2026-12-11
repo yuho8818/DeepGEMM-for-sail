@@ -18,6 +18,7 @@
 #include "cute/arch/mma.hpp"
 #include "../heuristics/common_bf16.hpp"
 #include "../heuristics/bf16_memory_policy.hpp"
+#include "../heuristics/bf16_buffered_output.hpp"
 // #include "../heuristics/gemm_search_space.hpp"
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
@@ -195,26 +196,30 @@ public:
         }
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
+                                     const char* kernel = "cutlass::gemm::kernel::DeepGemmUniversal") {
         if (args.launch_info.with_c || is_ppu1v5_device()) {
             const auto& params = args.kernel_params.no_tsm;
             const char* epilogue = args.launch_info.with_c
                 ? "GroupedBf16AddCEpilogueNoTsm<CollectiveEpilogue_noTsm, GroupedCStage, SHAPE_N>"
                 : ScalarNoC ? "Bf16ScalarEpilogueNoTsm<CollectiveEpilogue_noTsm>" : "CollectiveEpilogue_noTsm";
             return generate_source(args.launch_info, cute::get<1>(params.problem_shape), cute::get<2>(params.problem_shape),
-                                   sizeof(params), epilogue);
+                                   sizeof(params), epilogue, header, kernel);
         }
         const auto& params = args.kernel_params.with_tsm;
         const int n = cute::get<1>(params.problem_shape), k = cute::get<2>(params.problem_shape);
-        return generate_source(args.launch_info, n, k, sizeof(params), get_evt_epilogue_type(args, k));
+        return generate_source(args.launch_info, n, k, sizeof(params), get_evt_epilogue_type(args, k), header, kernel);
     }
 
     static std::string generate_source(const LaunchInfo& info, int scheduler_n, int scheduler_k,
-                                       size_t host_params_size, const std::string& epilogue_type) {
+                                       size_t host_params_size, const std::string& epilogue_type,
+                                       const char* header = "deep_gemm/impls/bf16_gemm_cutlass3.cuh",
+                                       const char* kernel = "cutlass::gemm::kernel::DeepGemmUniversal") {
         const PpuHwParams& hw = PpuHwParams::instance();
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cutlass3.cuh>
+#include <{23}>
 #include <deep_gemm/epilogue/bf16_gemm_notsm_810e.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
 #include <deep_gemm/epilogue/m_grouped_bf16_with_c.cuh>
@@ -266,7 +271,7 @@ static constexpr int WarpOnM = BLOCK_M / WARP_M;
 static constexpr int WarpOnN = BLOCK_N / WARP_N;
 
 using MmaInst = typename cutlass::gemm::config::GetAiuMmaInst<ArchTag, cutlass::bfloat16_t, cutlass::bfloat16_t, float>::type;
-using GroupedCStage = {23};
+using GroupedCStage = {25};
 using TiledMma = TiledMMA<
     MMA_Atom<MmaInst>,
     Layout<Shape<Int<WarpOnM>, Int<WarpOnN>, _1>>,
@@ -336,7 +341,7 @@ using CollectiveEpilogue_withTsm = typename cutlass::epilogue::collective::Colle
 using CollectiveEpilogue = {17};
 
 using TileScheduler = DeepGemmScheduler<kGemmType, SHAPE_N, SHAPE_K, BLOCK_M, BLOCK_N * N_EXPAND, NUM_GROUPS>;
-using GemmKernel = cutlass::gemm::kernel::DeepGemmUniversal<
+using GemmKernel = {24}<
     Shape<int,int,int,int>,
     {21},
     CollectiveEpilogue,
@@ -372,7 +377,7 @@ __global__ void {12}(
             epilogue_type, host_params_size, std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             BIsMNMajor ? "cutlass::layout::RowMajor" : "cutlass::layout::ColumnMajor",
             info.denseS2Opt ? "BF16GemmMainloop810E<CollectiveMainloop>" : "CollectiveMainloop",
-            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "",
+            ScalarNoC ? "#include <deep_gemm/epilogue/bf16_scalar.cuh>\n" : "", header, kernel,
             info.stage_c ? "GroupedBf16CStage<BLOCK_M, BLOCK_N, BLOCK_K, STAGES, SHAPE_K>" : "void");
     }
 
@@ -500,7 +505,9 @@ public:
                                info.b_cache_policy, info.nonpersistent);
     }
 
-    static std::string generate_impl(const Args& args) {
+    static std::string generate_impl(const Args& args,
+                                     const char* header = "deep_gemm/impls/bf16_gemm_cute_free.cuh",
+                                     const char* kernel = "BF16GemmCuteFreeKernel") {
         const auto& info = args.launch_info;
         const int shape_n = cute::get<1>(args.kernel_params.problem_shape);
         const bool is_aligned_n = (shape_n % info.block_n == 0);
@@ -509,13 +516,13 @@ public:
 
         return fmt::format(
             R"(
-#include <deep_gemm/impls/bf16_gemm_cute_free.cuh>
+#include <{16}>
 
 namespace deep_gemm {{
 
 using GemmTypeTag = std::integral_constant<GemmType, GemmType::{0}>;
 
-using Kernel = BF16GemmCuteFreeKernel<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
+using Kernel = {17}<{1}, {2}, {3}, {4}, {5}, {6}, {7}, {8}, {11}, {9}, {13}, GemmTypeTag, {12}, {14}, {15}>;
 
 }} // namespace deep_gemm
 
@@ -537,9 +544,45 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params) {{
             info.overlap_prologue ? "true" : "false",
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
-            info.b_cache_policy, info.nonpersistent ? "true" : "false");
+            info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel);
     }
 
+};
+
+// LaunchRuntime caches a single include hash per Derived runtime. Keep the
+// specialized include graph separate from the unchanged legacy BF16 runtime.
+// Only N/K/stages are compile-time; M stays runtime so varying prefill sizes
+// share one kernel per (N, K, stages).
+class BF16BufferedOutputRuntime final : public LaunchRuntime<BF16BufferedOutputRuntime> {
+public:
+    using Args = DenseBF16GemmCuteFreeRuntimeT<cutlass::bfloat16_t>::Args;
+    struct Params {
+        const cutlass::bfloat16_t *a, *b;
+        cutlass::bfloat16_t* d;
+        int m, n, k, lda, ldb, ldd;
+        DenseGemmTileSchedulerArguments scheduler;
+    };
+    static auto compile_key(const Args& args) {
+        return std::make_tuple(cute::get<1>(args.kernel_params.problem_shape),
+            cute::get<2>(args.kernel_params.problem_shape), args.launch_info.num_stages);
+    }
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_gemm/impls/bf16_buffered_output.cuh>
+using Kernel = deep_gemm::BufferedBf16Kernel<{0}, {1}, {2}>;
+static_assert(sizeof(Kernel::Params) == {4}, "buffered BF16 Params ABI mismatch");
+extern "C" __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
+__global__ void {3}(typename Kernel::Params params) {{
+  extern __shared__ char smem[];
+  params.N={0}; params.K={1};
+  params.lda={1}; params.ldb={1}; params.ldd={0};
+  params.scheduler={{uint32_t(params.M),{0},{1},nullptr}};
+  Kernel kernel;
+  kernel(params, smem);
+}}
+)", cute::get<1>(args.kernel_params.problem_shape), cute::get<2>(args.kernel_params.problem_shape),
+            args.launch_info.num_stages, args.launch_info.kernel_name, sizeof(Params));
+    }
 };
 
 // Dense GEMV (m == 1) JIT runtime. Host-side mirror of the device GemvDenseArgs
@@ -1533,6 +1576,51 @@ static void bf16_gemm_empty(const torch::Tensor& d, const std::optional<torch::T
         c ? d.copy_(*c) : d.zero_();
 }
 
+// Keep the retained strategy out of the legacy dispatcher's stack frame and
+// shortcut cache. The caller checks output dtype and handles C accumulation.
+[[gnu::noinline]] static bool bf16_gemm_buffered(const torch::Tensor& a, const torch::Tensor& b,
+        const torch::Tensor& d, int m, int n, int k, const std::optional<ConfigTuple>& configs) {
+    if (configs.has_value() ||
+        (reinterpret_cast<uintptr_t>(a.data_ptr()) | reinterpret_cast<uintptr_t>(b.data_ptr()) |
+         reinterpret_cast<uintptr_t>(d.data_ptr())) % 16 != 0 ||
+        !deep_gemm_adaptive::bf16_adaptive_enabled(m, n, k))
+        return false;
+    const auto prop = device_runtime->get_prop();
+    const int stages = buffered_output_stages(m, n, k, get_num_tensor_sms_810e(),
+        prop->multiProcessorCount, std::string(prop->name) == "ZW-M890P", true);
+    if (!stages || deep_gemm_lut::get_runtime_config(m, n, k, 1, GemmType::Normal,
+                                                   deep_gemm_lut::RuntimeLutKind::BF16)) return false;
+    using Runtime = BF16BufferedOutputRuntime;
+    Runtime::Args args{};
+    args.launch_info = {256,256,64,64,64,64,true,stages,"Normal","Default",
+        "bf16_deep_gemm_cute_free_ovlp_buffered_output",false,true};
+    args.kernel_params.problem_shape = {m,n,k,1};
+    auto runtime = compiler->build_cached<Runtime>(args.launch_info.kernel_name, args);
+    if (is_compile_only()) return true;
+    const auto stream = current_stream();
+    const int smem = stages * 512 * 64 * sizeof(cutlass::bfloat16_t);
+    auto config = construct_launch_config(runtime->kernel, stream, smem, dim3(39), dim3(512));
+    Runtime::Params params{reinterpret_cast<const cutlass::bfloat16_t*>(a.data_ptr()),
+        reinterpret_cast<const cutlass::bfloat16_t*>(b.data_ptr()),
+        reinterpret_cast<cutlass::bfloat16_t*>(d.data_ptr()),m,n,k,k,k,n,
+        {uint32_t(m),uint32_t(n),uint32_t(k),nullptr}};
+    DgProfParam profiling;
+    if (profiling_enabled()) profiling.set_params(GemmType::Normal,false,"bf16",1,m,n,k,0,nullptr,stream);
+    {
+        auto guard = show_gemm_ut(profiling);
+        DG_HGGC_UNIFIED_CHECK(launch_kernel(runtime->kernel, config, params));
+    }
+    if (const auto log = std::getenv("show_log"); log && isdigit(*log)) {
+        int regs = 0, stack = 0;
+        hgFuncGetAttribute(&regs, HG_FUNC_ATTRIBUTE_NUM_REGS, runtime->kernel);
+        hgFuncGetAttribute(&stack, HG_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, runtime->kernel);
+        printf("[DenseGemm_BF16_Buffered:] problem:[%d,%d,%d], grid:39, threads:512\n",m,n,k);
+        printf("ThreadblockShape[256,256,64], WarpShape[64,64,64], stages:%d, SMSIZE:%d, vreg:%d, stack:%d\n",
+               stages,smem,regs,stack);
+    }
+    return true;
+}
+
 static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d,
                       const int& m, const int& n, const int& k,
                       std::optional<ConfigTuple> configs = std::nullopt,
@@ -1567,8 +1655,12 @@ static void bf16_gemm(const torch::Tensor& a, const torch::Tensor& b, const torc
         bf16_gemm_810e(a, b, d, m, n, k, configs);
     else if (d.scalar_type() == torch::kFloat)
         bf16_gemm_impl<float>(a, b, d, m, n, k, configs);
-    else
+    else {
+        if (buffered_output_shape_stages(m, n, k) &&
+            buffered_output_automatic(m, n, k) &&
+            bf16_gemm_buffered(a, b, d, m, n, k, configs)) return;
         bf16_gemm_impl<cutlass::bfloat16_t>(a, b, d, m, n, k, configs);
+    }
 }
 
 } // namespace deep_gemm
