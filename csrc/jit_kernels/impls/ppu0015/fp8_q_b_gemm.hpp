@@ -74,7 +74,8 @@ public:
         // The tail includes the regular epilogue, so both paths hash both headers.
         auto code = Base::generate_impl(args.base, "deep_gemm/impls/ppu0015_fp8_q_b_tail.cuh",
             args.prefetch_next ? tail_kernel_name
-                               : "cutlass::gemm::kernel::DenseGemmKernel");
+                               : "cutlass::gemm::kernel::DenseGemmKernel",
+            "GemmOcc::kMinBlocksPerMultiprocessor", sizeof(KernelParams));
         const auto start = code.find("using CollectiveEpilogue = ");
         const auto end = code.find("\n\nusing TileScheduler", start);
         DG_HOST_ASSERT(start != std::string::npos && end != std::string::npos);
