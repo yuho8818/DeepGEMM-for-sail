@@ -49,10 +49,10 @@ public:
         const char* tail_kernel_name = args.tail_factor == 2
             ? "deep_gemm::q_b_detail::TailKernel2"
             : "deep_gemm::q_b_detail::TailKernel4";
-        auto code = args.prefetch_next
-            ? Base::generate_impl(args.base, "deep_gemm/impls/fp8_q_b_tail.cuh",
-                                  tail_kernel_name)
-            : Base::generate_impl(args.base, "deep_gemm/impls/fp8_q_b_epilogue.cuh");
+        // LaunchRuntime caches one include hash per runtime type, not per key.
+        // The tail includes the regular epilogue, so both paths hash both headers.
+        auto code = Base::generate_impl(args.base, "deep_gemm/impls/fp8_q_b_tail.cuh",
+            args.prefetch_next ? tail_kernel_name : "cutlass::gemm::kernel::DenseGemmKernel");
         const auto start = code.find("using CollectiveEpilogue = ");
         const auto end = code.find("\n\nusing TileScheduler", start);
         DG_HOST_ASSERT(start != std::string::npos && end != std::string::npos);
@@ -165,9 +165,23 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
         split_index,
         tail_factor};
     const auto& runtime = compiler->build_cached<Runtime>(name, args);
+    if (is_compile_only())
+        return;
     int blocks = 0;
-    DG_HGGC_UNIFIED_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks, runtime->kernel, args.launch_args.block_dim.x, args.launch_args.smem_size));
+    const auto threads = args.launch_args.block_dim.x;
+    const auto shared_bytes = args.launch_args.smem_size;
+#if HGGCRT_VERSION >= 12080 && defined(DG_JIT_USE_RUNTIME_API)
+    DG_HGGC_RUNTIME_CHECK(hggcFuncSetAttribute(
+        runtime->kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+    DG_HGGC_RUNTIME_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, runtime->kernel, threads, shared_bytes));
+#else
+    DG_HGGC_DRIVER_CHECK(lazy_hgFuncSetAttribute(
+        runtime->kernel, HG_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared_bytes));
+    DG_HGGC_DRIVER_CHECK(hgOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, runtime->kernel, threads, shared_bytes));
+#endif
+    TORCH_CHECK(blocks > 0, "Q_B GEMM has no resident blocks");
     args.launch_args.grid_dim.x *= blocks;
     Runtime::launch(runtime, args);
 }

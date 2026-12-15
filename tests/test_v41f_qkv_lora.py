@@ -1,7 +1,10 @@
+from statistics import median
+
 import pytest
 import torch
 
 import deep_gemm
+from deep_gemm.q_b import q_b_packet_permutation
 from deep_gemm.testing import bench
 
 
@@ -148,6 +151,143 @@ def test_packet_qkv_rotated_q8_replay(with_indexer):
     check()
 
 
+@pytest.mark.parametrize("n", [32768, 36864])
+def test_v41f_qkv_lora_packet_q_b(n):
+    require_m890()
+    run_packet_case(256, n)
+
+
+@torch.inference_mode()
+def run_packet_case(m, n, *, check_accuracy=True, benchmark=False):
+    assert n in (32768, 36864)
+    main = 32768
+    generator = torch.Generator().manual_seed(1873)
+    x, wa, wb = [
+        tuple(t.cuda() for t in fp8_operand(shape, generator))
+        for shape in ((m, 5120), (1792, 5120), (n, 1280))
+    ]
+    packet = deep_gemm.prepare_q_b_packet_weights(wb[0][:main], wb[1][:main])
+    if n != main:
+        packet = (
+            torch.cat((packet[0].view(torch.uint8), wb[0][main:].view(torch.uint8))).view(wb[0].dtype),
+            torch.cat((packet[1], wb[1][main:])),
+        )
+    undo = q_b_packet_permutation(x[0].device).argsort()
+    q_norm = (torch.rand(1280, generator=generator) + 0.5).bfloat16().cuda()
+    kv_norm = (torch.rand(512, generator=generator) + 0.5).bfloat16().cuda()
+    angles = torch.rand(512, 32, generator=generator) * 8 - 4
+    rope = torch.cat((angles.cos(), angles.sin()), dim=-1).cuda()
+    positions = torch.arange(m, device="cuda", dtype=torch.int32).mul_(17).remainder_(len(rope))
+    pages, page_size = (m + 15) // 16 + 1, 16
+    capacity = pages * page_size
+    slots = torch.arange(m, device="cuda", dtype=torch.int32) + 1
+    slots[:3] = slots.new_tensor([0, -1, capacity])
+    cache_ref = torch.empty((pages, page_size, 1, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    cache_out, cache_plain = torch.empty_like(cache_ref), torch.empty_like(cache_ref)
+
+    def output(columns):
+        backing = torch.full((m * columns + 128,), 1024, device="cuda", dtype=torch.bfloat16)
+        return backing[:m * columns].view(m, columns), backing[m * columns:]
+
+    q_ref, _ = output(n)
+    q_plain, _ = output(n)
+    q_out, guard_q = output(main)
+    index_out, guard_index = output(n - main) if n != main else (None, None)
+    regular = deep_gemm.experimental.v41f_qkv_lora_uniform_fp8
+    direct = deep_gemm.experimental.v41f_qkv_lora_uniform_fp8_packet_q_b
+
+    def baseline():
+        regular(x, wa, packet, q_norm, kv_norm, positions, rope, slots, q_ref, cache_ref,
+                1e-6, skip_slot_zero=True)
+        return q_ref[:, :main].index_select(1, undo), q_ref[:, main:].contiguous()
+
+    def candidate():
+        direct(x, wa, packet, q_norm, kv_norm, positions, rope, slots, q_out, cache_out,
+               1e-6, skip_slot_zero=True, index_q=index_out)
+
+    if not check_accuracy and not benchmark:
+        candidate()
+        torch.cuda.synchronize()
+        return
+
+    def reset():
+        for cache in (cache_ref, cache_out, cache_plain):
+            cache.view(torch.uint8).fill_(0xA5)
+        q_out.fill_(float("nan"))
+        if index_out is not None:
+            index_out.fill_(float("nan"))
+
+    def verify(expected):
+        regular(x, wa, wb, q_norm, kv_norm, positions, rope, slots, q_plain, cache_plain,
+                1e-6, skip_slot_zero=True)
+        main_ref, index_ref = expected
+        # Numerical reductions may use different tiles; layout mismatches do not
+        # satisfy these tolerances with independently generated weights and scales.
+        for actual, ref in ((q_out, main_ref), (q_out, q_plain[:, :main]),
+                            (index_out, index_ref), (index_out, q_plain[:, main:])):
+            if actual is not None:
+                delta = (actual.float() - ref.float()).norm() / ref.float().norm()
+                assert delta.item() < 0.005, delta
+        for cache in (cache_ref, cache_plain):
+            assert torch.equal(cache.view(torch.uint8), cache_out.view(torch.uint8))
+        mask = torch.ones(capacity, dtype=torch.bool, device="cuda")
+        mask[slots[(slots > 0) & (slots < capacity)].long()] = False
+        cached = cache_out.view(torch.uint8).view(capacity, 512)
+        assert torch.all(cached[mask] == 0xA5)
+        assert torch.any(cached[~mask] != 0xA5)
+        assert torch.all(guard_q == 1024)
+        if guard_index is not None:
+            assert torch.all(guard_index == 1024)
+
+    reset()
+    candidate()
+    if check_accuracy:
+        verify(baseline())
+    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    with torch.cuda.graph(graphs[0]):
+        expected = baseline()
+    with torch.cuda.graph(graphs[1]):
+        candidate()
+    if check_accuracy:
+        old = q_out.clone()
+        x[0].view(torch.uint8).copy_(x[0].view(torch.uint8).flip(0))
+        x[1].copy_(x[1].flip(0))
+        positions.add_(33).remainder_(len(rope))
+        slots.copy_(slots.roll(17))
+        reset()
+        for graph in graphs:
+            graph.replay()
+        verify(expected)
+        assert not torch.equal(old, q_out)
+        replay_q = q_out.clone()
+        replay_index = index_out.clone() if index_out is not None else None
+        replay_cache = cache_out.view(torch.uint8).clone()
+        reset()
+        candidate()
+        assert torch.equal(replay_q, q_out)
+        assert index_out is None or torch.equal(replay_index, index_out)
+        assert torch.equal(replay_cache, cache_out.view(torch.uint8))
+
+    if benchmark:
+        samples = [[], []]
+        for i in range(6):
+            for index in ((0, 1) if i % 2 == 0 else (1, 0)):
+                graph = graphs[index]
+                for _ in range(12):
+                    graph.replay()
+                start = torch.cuda.Event(enable_timing=True)
+                stop = torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(160):
+                    graph.replay()
+                stop.record()
+                stop.synchronize()
+                samples[index].append(start.elapsed_time(stop) * 1000 / 160)
+        old_us, new_us = (median(arm) for arm in samples)
+        print(f"Packet Q-B M={m} N={n} K=1280: {old_us:.2f} -> {new_us:.2f} us; "
+              f"baseline_us={samples[0]}, packet_us={samples[1]}", flush=True)
+
+
 def test_v41f_qkv_lora_mega_mhc():
     require_m890()
     run_case(129, 36864, cos_rows=73, cache_pages=10, slots_per_page=17,
@@ -183,6 +323,9 @@ def test_v41f_qkv_lora_factored_rms_overflow():
 def replay_v41f_qkv_lora(case, *, check_accuracy, benchmark=False):
     if case["data_type"] != torch.float8_e4m3fn:
         raise ValueError("V41fQkvLora requires data_type:fp8")
+    if case.get("packet_q_b", 0):
+        return run_packet_case(case["m"], case["n"], check_accuracy=check_accuracy,
+                               benchmark=benchmark)
     return run_case(
         case["m"], case["n"], cos_rows=case.get("cos_rows"), cache_pages=case.get("cache_pages"),
         slots_per_page=case.get("slots_per_page", 8), page_stride_bytes=case.get("page_stride_bytes"),

@@ -218,7 +218,8 @@ inline void launch_v41f_projection(
 }
 
 inline HgtxRangeGuard profile_v41f_qkv_lora(int m, int n, const torch::Tensor& cos_sin,
-                                         const torch::Tensor& cache, float eps, bool skip_slot_zero) {
+                                         const torch::Tensor& cache, float eps, bool skip_slot_zero,
+                                         bool packet_q_b) {
     if (!profiling_enabled())
         return HgtxRangeGuard{};
     DgProfParam params("V41fQkvLora", "fp8");
@@ -232,6 +233,8 @@ inline HgtxRangeGuard profile_v41f_qkv_lora(int m, int n, const torch::Tensor& c
         params.add_params("cache_slot_bytes", kV41KVRank);
         params.add_params("skip_slot_zero", static_cast<int>(skip_slot_zero));
     }
+    if (packet_q_b)
+        params.add_params("packet_q_b", 1);
     params.add_params("eps", fmt::format("{:.{}g}", eps, std::numeric_limits<float>::max_digits10));
     return show_gemm_ut(params);
 }
@@ -254,7 +257,7 @@ inline void run_v41f_qkv_lora(
     constexpr int kProjectionWidth = kV41QRank + kV41KVRank;
     const int m = static_cast<int>(x.first.size(0));
     const int n = static_cast<int>(q_b_weight.first.size(0));
-    const auto profiling_guard = profile_v41f_qkv_lora(m, n, cos_sin, cache, eps, skip_slot_zero);
+    const auto profiling_guard = profile_v41f_qkv_lora(m, n, cos_sin, cache, eps, skip_slot_zero, packet_q_b);
     if (get_env<int>("show_log", 0)) {
         printf("[V41fQkvLora] path=%s, M:%d, N:%d\n",
                plan.cooperative_rows ? "cooperative (2 kernels)" : "standalone rows (3 kernels)", m, n);
