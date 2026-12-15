@@ -1733,6 +1733,9 @@ public:
         Kernel op;
         auto score = [&](deep_gemm::FP4VarlenQBlock task, uint32_t begin, uint32_t end) {
             if (task.valid_q != 4) return;
+            const uint32_t max_tiles = p.logits_stride / BK;
+            end = min(end, max_tiles);
+            if (begin >= end) return;
             task.context_len = min(task.context_len, end * BK);
             op.run_task(p, smem, 0, begin, end, 0, Int<4>{}, cute::false_type{},
                         Int<0>{}, Int<0>{}, task, {}, params.physical_block_limit);
