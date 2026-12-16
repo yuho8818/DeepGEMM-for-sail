@@ -318,22 +318,121 @@ int dual_b_lut_checks(std::vector<std::string>* sources = nullptr) {
 }
 
 int int8_checks() {
-    using Runtime = DenseINT8GemmCutlass3Runtime;
-    auto args = dense_args<Runtime>();
-    args.type_info = "int8_t"; args.launch_info.warp_k = 64;
-    int count = tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
-    count += check_change<Runtime>(args, [](auto& a) {
-        a.type_info = "cutlass::float_e4m3_t";
-    }, "INT8/FP8 channel element type");
-    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.warp_k = 32; }, "warp_k");
-    count += check_change<Runtime>(args, [](auto& a) { a.launch_info.dense_s2_opt = true; }, "dense_s2_opt");
-    count += check_change<Runtime>(args, [](auto& a) {
-        cute::get<1>(a.kernel_params.problem_shape) = 514;
-    }, "N alignment");
-    count += check_change<Runtime>(args, [](auto& a) {
-        cute::get<1>(a.kernel_params.problem_shape) = 768;
-        cute::get<2>(a.kernel_params.problem_shape) = 1024;
-    }, "aligned N and runtime K", false);
+    static_assert(sizeof(DenseGemmTileSchedulerArguments) == 24,
+                  "DenseGemmTileSchedulerArguments ABI size mismatch");
+    int count = 0;
+
+    // 1. DenseINT8GemmCutlass3Runtime (non-batched)
+    {
+        using Runtime = DenseINT8GemmCutlass3Runtime;
+        auto args = dense_args<Runtime>();
+        args.type_info = "int8_t"; args.launch_info.warp_k = 64;
+        count += tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.type_info = "cutlass::float_e4m3_t";
+        }, "INT8/FP8 channel element type");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.warp_k = 32; }, "warp_k");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.dense_s2_opt = true; }, "dense_s2_opt");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.overlap_prologue = true; }, "overlap_prologue");
+        auto overlap_args = args;
+        overlap_args.launch_info.overlap_prologue = true;
+        count += check_change<Runtime>(overlap_args, [](auto& a) { a.launch_info.stream_k = true; }, "stream_k");
+        count += check_change<Runtime>(args, [](auto& a) {
+            cute::get<1>(a.kernel_params.problem_shape) = 514;
+        }, "N alignment");
+        count += check_change<Runtime>(args, [](auto& a) {
+            cute::get<1>(a.kernel_params.problem_shape) = 768;
+            cute::get<2>(a.kernel_params.problem_shape) = 1024;
+        }, "aligned N and runtime K", false);
+        const auto src = Runtime::generate_impl(overlap_args);
+        if (src.find("DenseGemmScheduler<BLOCK_M, BLOCK_N, 2, 0, false>") == std::string::npos ||
+            src.find("static_assert(sizeof(GemmKernel::Params) ==") == std::string::npos)
+            throw std::runtime_error("Unexpected DenseINT8GemmCutlass3Runtime generated source");
+        ++count;
+    }
+
+    // 2. BatchDenseINT8GemmCutlass3Runtime (batched)
+    {
+        using Runtime = BatchDenseINT8GemmCutlass3Runtime;
+        auto args = dense_args<Runtime>();
+        args.type_info = "cutlass::float_e4m3_t";
+        args.launch_info.warp_k = 64;
+        args.launch_info.gemm_type = "Batched";
+        args.kernel_params.problem_shape = cute::make_tuple(512, 1024, 4096, 8);
+        args.kernel_params.scheduler.num_groups = 8;
+        count += tile_checks<Runtime>(args) + dynamic_checks<Runtime>(args);
+        count += check_change<Runtime>(args, [](auto& a) { a.type_info = "int8_t"; }, "batched element type");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.warp_k = 32; }, "batched warp_k");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.dense_s2_opt = true; }, "batched dense_s2_opt");
+        count += check_change<Runtime>(args, [](auto& a) { a.launch_info.overlap_prologue = true; }, "batched overlap_prologue");
+        auto overlap_args = args;
+        overlap_args.launch_info.overlap_prologue = true;
+        count += check_change<Runtime>(overlap_args, [](auto& a) { a.launch_info.stream_k = true; }, "batched stream_k");
+        count += check_change<Runtime>(args, [](auto& a) {
+            cute::get<1>(a.kernel_params.problem_shape) = 1032;
+        }, "batched N alignment");
+        count += check_change<Runtime>(args, [](auto& a) {
+            cute::get<1>(a.kernel_params.problem_shape) = 1280;
+            cute::get<2>(a.kernel_params.problem_shape) = 2048;
+            cute::get<3>(a.kernel_params.problem_shape) = 16;
+            a.kernel_params.scheduler.num_groups = 16;
+        }, "batched aligned N, runtime K and num_groups", false);
+        const auto src = Runtime::generate_impl(overlap_args);
+        if (src.find("DenseGemmScheduler<BLOCK_M, BLOCK_N, 2, 0, true>") == std::string::npos ||
+            src.find("static_assert(sizeof(GemmKernel::Params) ==") == std::string::npos)
+            throw std::runtime_error("Unexpected BatchDenseINT8GemmCutlass3Runtime generated source");
+        ++count;
+    }
+
+    // 3. StreamKFixupRuntime
+    {
+        using Runtime = StreamKFixupRuntime;
+        Runtime::Args args{};
+        args.block_m = 256; args.block_n = 256; args.block_k = 128; args.num_stages = 4; args.is_batched = false;
+        args.m = 512; args.n = 5120; args.k = 8192; args.num_groups = 1; args.num_ctas = 39;
+        args.stride_d_m = 5120; args.stride_sa_m = 1; args.stride_sb_n = 1;
+        count += check_change<Runtime>(args, [](auto& a) { a.block_m = 192; }, "fixup block_m");
+        count += check_change<Runtime>(args, [](auto& a) { a.block_n = 192; }, "fixup block_n");
+        count += check_change<Runtime>(args, [](auto& a) { a.block_k = 64; }, "fixup block_k");
+        count += check_change<Runtime>(args, [](auto& a) { a.num_stages = 3; }, "fixup num_stages");
+        count += check_change<Runtime>(args, [](auto& a) { a.is_batched = true; }, "fixup is_batched");
+        count += check_change<Runtime>(args, [](auto& a) {
+            a.launch_args.grid_dim = dim3(64, 1, 1);
+            a.partials = reinterpret_cast<const float*>(uintptr_t(0x1000));
+            a.scale_a = reinterpret_cast<const float*>(uintptr_t(0x2000));
+            a.scale_b = reinterpret_cast<const float*>(uintptr_t(0x3000));
+            a.out_d = reinterpret_cast<cutlass::bfloat16_t*>(uintptr_t(0x4000));
+            a.m = 1024; a.n = 5128; a.k = 15360; a.num_groups = 8; a.num_ctas = 33;
+            a.stride_d_m = 5128; a.stride_d_b = 1024 * 5128;
+            a.stride_sa_m = 8; a.stride_sa_b = 1;
+            a.stride_sb_n = 1; a.stride_sb_b = 5128;
+        }, "fixup runtime dims, pointers and strides", false);
+    }
+
+    // 4. FP8-only M>=192 LUT isolation & tail_splitk_factor invariants
+    for (const auto& [key, tile] : deep_gemm_int8_lut::get_fp8_dense_ext_lut_1v5()) {
+        (void)tile;
+        if (std::get<0>(key) < 192)
+            throw std::runtime_error("FP8 extended LUT must not include M <= 128");
+        ++count;
+    }
+    if (deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(128, 4608, 5120).has_value() ||
+        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(64, 5120, 8192).has_value() ||
+        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(177, 5120, 8192).has_value() ||
+        deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(191, 5120, 8192).has_value())
+        throw std::runtime_error("FP8 extended LUT must reject M < 192");
+    if (deep_gemm::is_ppu1v5_device() &&
+        !deep_gemm_int8_lut::get_best_fp8_dense_ext_from_lut(192, 5120, 8192).has_value())
+        throw std::runtime_error("FP8 extended LUT must match M == 192 entry");
+    if (tail_splitk_factor(0u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(39u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(1u, 39u, 64u, 4u) != 8u ||
+        tail_splitk_factor(5u, 39u, 64u, 4u) != 7u ||
+        tail_splitk_factor(17u, 39u, 128u, 4u) != 2u ||
+        tail_splitk_factor(20u, 39u, 64u, 4u) != 1u ||
+        tail_splitk_factor(1u, 39u, 6u, 4u) != 1u)
+        throw std::runtime_error("tail_splitk_factor invariant failed");
+    count += 7;
     return count;
 }
 

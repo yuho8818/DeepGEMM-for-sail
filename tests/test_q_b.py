@@ -86,6 +86,9 @@ class TestQB(unittest.TestCase):
             with self.subTest(m=m):
                 check_outputs(self.weights, m, config)
 
+    def test_b64_packet_replay(self):
+        check_outputs(self.weights, 256)
+
     @torch.inference_mode()
     def test_validation(self):
         _, _, w, s = self.weights
