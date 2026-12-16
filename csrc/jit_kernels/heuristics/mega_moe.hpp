@@ -352,6 +352,16 @@ static MegaMoEL2Config get_l2_config(
         if (smem <= 256 * 1024 && k % t.bk == 0 && (t.bn == 128 || t.bn == 256))
             config = {config.num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.stages, smem};
     }
+    // W4A4 L2 uses packed K bytes. Keep the original plan for other layouts and Draft.
+    if (n == 5120 && k == 1152 && num_experts_per_rank >= 24 && config.block_n == 256 &&
+        ((expected_m > 0 && expected_m <= 64) || (expected_m >= 96 && expected_m <= 160))) {
+        const auto t = expected_m <= 64 ? CopyTile{64, 256, 64, 32, 64, 4}
+                                        : CopyTile{256, 256, 128, 64, 64, 3};
+        const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            t.stages, t.bm, t.bn, t.wm, t.wn, t.bk, n, false, false));
+        if (smem <= 256 * 1024)
+            config = {config.num_sms, t.bm, t.bn, t.bk, t.wm, t.wn, t.stages, smem};
+    }
     const int old_wn = config.warp_n;
     config.warp_n = std::max(config.warp_n, 32);
     if (config.warp_n != old_wn)

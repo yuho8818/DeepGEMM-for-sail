@@ -806,6 +806,26 @@ def mega_moe_smoke(mega_moe_group, request):
         buffer.destroy()
 
 
+@pytest.mark.parametrize("mega_moe_smoke", [CASES[0]], indirect=True, ids=["w4a4"])
+def test_mega_moe_split_phases(mega_moe_smoke):
+    sample = mega_moe_smoke
+    with pytest.raises(RuntimeError, match="Invalid MegaMoE phase"):
+        deep_gemm.set_mega_moe_phase_config(1)
+    with pytest.raises(RuntimeError, match="SM budget"):
+        deep_gemm.set_mega_moe_phase_config(8, 0)
+    reference = sample.pipeline().clone()
+    _pre_dispatch(sample.x, sample.ids, sample.weights, sample.buffer)
+    sample.y.fill_(float("nan"))
+    try:
+        for phase, sms in ((7, 0), (8, min(24, deep_gemm.get_num_sms())), (4, 0)):
+            deep_gemm.set_mega_moe_phase_config(phase, sms)
+            deep_gemm.fp4_fp4_mega_moe(sample.y, sample.w1, sample.w2, sample.buffer, **sample.options)
+    finally:
+        deep_gemm.set_mega_moe_phase_config()
+    assert torch.equal(reference.view(torch.int16), sample.y.view(torch.int16))
+    assert torch.equal(reference.view(torch.int16), sample.pipeline().view(torch.int16))
+
+
 @_smoke_precisions
 def test_mega_moe_smoke_api(mega_moe_smoke, mega_moe_group):
     sample = mega_moe_smoke
