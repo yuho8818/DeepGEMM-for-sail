@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include "adaptive_tile_selector.hpp"
 #include "common_fp4.hpp"
 #include <deep_gemm/layout/dispatch_layout.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
@@ -50,6 +51,8 @@ static MmaKind parse_mma_kind(const std::string& mma_type_str) {
 struct MegaMoEPhaseConfig {
     int num_sms, block_m, block_n, block_k, warp_m, warp_n, num_stages;
     int smem_size;
+
+    int num_warps() const { return (block_m / warp_m) * (block_n / warp_n); }
 };
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
@@ -141,21 +144,8 @@ struct CopyTile {
     int bm, bn, bk, wm, wn, stages;
 };
 
-// K and BK count physical payload bytes. FP4 keeps its 16-tile minimum;
-// INT8 selects stripes by byte size. Both allow at most seven publications.
-static int aligned_copy_ktpf(int k, int bk, int min_k_tiles = 16) {
-    DG_HOST_ASSERT(k > 0 && bk > 0 && k % bk == 0 && k % 256 == 0);
-    const int initial_stripe = 512 * next_power_of_two(ceil_div(k, 1024));
-    const int stripe_bytes = std::max({min_k_tiles * bk, initial_stripe, std::min(k, 2048)});
-    const int alignment = 512 / std::gcd(bk, 512);
-    const int minimum = std::max(ceil_div(stripe_bytes, bk), ceil_div(k / bk, 7));
-    return ceil_div(minimum, alignment) * alignment;
-}
-
 static bool fused_tile_fits(const MegaMoEPhaseConfig& config, int num_ranks, int num_experts_per_rank) {
-    const int bm = config.block_m, bn = config.block_n;
-    const int threads = (bm / config.warp_m) * (bn / config.warp_n) * 32;
-    return threads >= 64 && bn >= 64 &&
+    return config.num_warps() >= 2 && config.block_n >= 64 &&
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks) <= config.smem_size;
 }
 
@@ -192,7 +182,7 @@ static std::optional<CopyTile> select_l2_tile(
 static int select_l1_copy_blocks(
     int expected_m, int n, int k, int num_experts_per_rank, const MegaMoEPhaseConfig& config,
     int k_tiles_per_flag, std::optional<int> split_copy_warps = std::nullopt) {
-    const int compute_warps = (config.block_m / config.warp_m) * (config.block_n / config.warp_n);
+    const int compute_warps = config.num_warps();
     const int warps = split_copy_warps.value_or(compute_warps);
     DG_HOST_ASSERT(warps > 0 && compute_warps > 0);
     const int cta_slots = config.num_sms * std::min(4, 16 / compute_warps);
@@ -236,28 +226,116 @@ static int select_l1_copy_blocks(
     return best_ncb;
 }
 
-static MegaMoEL1Config get_l1_config(
+// KTPF counts K tiles per ready flag. K and BK are packed bytes.
+static int stripe_ktpf(int stripe_bytes, int bk, int min_k_tiles) {
+    const int min_bytes = min_k_tiles * bk;
+    const int alignment = std::lcm(bk, 512);
+    return align(std::max(stripe_bytes, min_bytes), alignment) / bk;
+}
+
+// The copy CTA score uses only the stripe count. Split long FP4 rows in half before
+// alignment. INT8 and explicit FP4 records keep the original power-of-two width.
+static int aligned_copy_ktpf(int k, int bk, int min_k_tiles, bool balance = false) {
+    DG_HOST_ASSERT(k > 0 && bk > 0 && k % bk == 0 && k % 256 == 0);
+    int stripe_bytes = k;
+    if (k > 2048) stripe_bytes = balance ? k / 2 : next_power_of_two(k / 2);
+    return stripe_ktpf(stripe_bytes, bk, min_k_tiles);
+}
+
+struct L1GemmConfig {
+    MegaMoEPhaseConfig base, tile;
+    bool has_record;
+};
+
+struct L1CopyConfig {
+    int num_blocks, k_tiles_per_flag;
+};
+
+static L1CopyConfig select_l1_copy_config(
+    const L1GemmConfig& gemm, int n, int k, int groups, int expected_m) {
+    const auto& [base, tile, has_record] = gemm;
+    // Score the original tile before merging stripes to keep the copy CTA budget stable.
+    constexpr int min_k_tiles = 16;  // Leave enough work in the first stripe to overlap the next copy.
+    const int ktpf = aligned_copy_ktpf(k, base.block_k, min_k_tiles, /*balance=*/!has_record);
+    const int blocks = select_l1_copy_blocks(expected_m, n, k, groups, base, ktpf);
+    if (has_record) return {blocks, ktpf};
+
+    // Copy CTAs use the final GEMM warp count. One flag saves a fence but delays the first K tile.
+    constexpr int max_loads_per_warp = 32;
+    const int64_t loads_per_warp = int64_t(ceil_div(expected_m, tile.num_warps())) * ceil_div(k, 512);
+    if (loads_per_warp > max_loads_per_warp) return {blocks, ktpf};
+    return {blocks, stripe_ktpf(k, tile.block_k, min_k_tiles)};
+}
+
+// Estimate register pressure before JIT. The launch uses compiled occupancy.
+static int l1_cta_slots(const hggcDeviceProp& prop, const MegaMoEPhaseConfig& tile) {
+    const int warps = tile.num_warps();
+    int resident = std::min({8, prop.maxThreadsPerMultiProcessor / (32 * warps),
+                             int(prop.sharedMemPerMultiprocessor / tile.smem_size)});
+    while (resident > 1 && !deep_gemm_adaptive::tile_spill_ok(tile.warp_m, tile.warp_n, warps * resident))
+        --resident;
+    return tile.num_sms * resident;
+}
+
+static MegaMoEPhaseConfig tune_l1_pipeline(
+    const MegaMoEPhaseConfig& base, int n, int groups, int expected_m) {
+    // Spread the same CTA tile over one warp per engine without widening WarpN.
+    if (base.num_warps() > deep_gemm_adaptive::WE_PER_CU) return base;
+
+    const int bm = base.block_m, bn = base.block_n;
+    const int wn = bn * (bm / base.warp_m) / deep_gemm_adaptive::WE_PER_CU;
+    if (wn < 16) return base;
+
+    const auto prop = device_runtime->get_prop();
+    const int base_slots = l1_cta_slots(*prop, base);
+    if (!base_slots) return base;
+
+    const int64_t tasks = int64_t(groups) * ceil_div(expected_m, bm) * ceil_div(n, bn);
+    const auto waves = ceil_div<int64_t>(tasks, base_slots);
+
+    auto candidate = base;
+    candidate.warp_n = wn;
+    ++candidate.num_stages;
+    const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        candidate.num_stages, bm, bn, base.warp_m, wn, base.block_k, n, false, false));
+    candidate.smem_size = std::max(base.smem_size, smem);
+
+    // Trade residency for another prefetch stage only within the same wave count.
+    const int candidate_slots = l1_cta_slots(*prop, candidate);
+    return candidate_slots * waves >= tasks ? candidate : base;
+}
+
+static L1GemmConfig select_l1_gemm_config(
     int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
-    auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
+    auto base = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 32));
     // Metadata preprocessing reuses the GEMM shared allocation before compute.
-    config.smem_size = std::max(config.smem_size,
+    base.smem_size = std::max(base.smem_size,
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks));
-    DG_HOST_ASSERT(fused_tile_fits(config, num_ranks, num_experts_per_rank));
+    DG_HOST_ASSERT(fused_tile_fits(base, num_ranks, num_experts_per_rank));
 
-    const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, config);
+    const auto record = select_copy_tile(n, k, num_experts_per_rank, num_ranks, expected_m, base);
     if (record) {
         const auto& t = *record;
-        const MegaMoEPhaseConfig candidate{config.num_sms, t.bm, t.bn, t.bk,
+        const MegaMoEPhaseConfig candidate{base.num_sms, t.bm, t.bn, t.bk,
             t.wm, t.wn, t.stages, std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
                 t.stages, t.bm, t.bn, t.wm, t.wn, t.bk, n, false, false))};
         if (fused_tile_fits(candidate, num_ranks, num_experts_per_rank)) {
-            config = candidate;
+            base = candidate;
         }
     }
-    const int k_tiles_per_flag = aligned_copy_ktpf(k, config.block_k);
-    return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
+
+    // Retain the base tile for scoring copy CTAs, even when the compute layout changes.
+    const auto tile = record ? base : tune_l1_pipeline(base, n, num_experts_per_rank, expected_m);
+    return {base, tile, record.has_value()};
+}
+
+static MegaMoEL1Config get_l1_config(
+    int shape_m, int n, int k, int num_experts_per_rank, int num_sms, int num_ranks, int expected_m) {
+    const auto gemm = select_l1_gemm_config(shape_m, n, k, num_experts_per_rank, num_sms, num_ranks, expected_m);
+    const auto copy = select_l1_copy_config(gemm, n, k, num_experts_per_rank, expected_m);
+    return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
 static MegaMoEL2Config get_l2_config(
