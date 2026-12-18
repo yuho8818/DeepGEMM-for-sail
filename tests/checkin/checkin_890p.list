@@ -24,6 +24,8 @@ V41fQkvLora,data_type:fp8,m:256,n:36864,cache_slot_bytes:512,skip_slot_zero:1,pa
 # Replay coverage for decode and a prefill tail.
 V41fWvOProj,data_type:fp8,m:1
 V41fWvOProj,data_type:fp8,m:128
+V41fWvOProj,data_type:fp8,m:512
+V41fWvOProj,data_type:fp8,m:1024
 V41fWvOProj,data_type:fp8,m:2049
 
 # ============ DenseGemm ============
