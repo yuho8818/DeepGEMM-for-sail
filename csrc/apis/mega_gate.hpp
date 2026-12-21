@@ -32,6 +32,7 @@ namespace deep_gemm::mega_gate {
  *     unmapped_topk_idx              [T,K] int64 | None
  *     force_random                   [T] bool | None
  *     out                            ([T,K'] int64, [T,K'] FP32) | None
+ *     low_smem_tile                  bool, request a tile for overlap with packed shared experts
  *     round_logits_to_bf16           bool, emulate a BF16 GEMM output before routing
  *
  * Returns:
@@ -63,7 +64,7 @@ bf16_mega_gate(const torch::Tensor& x,
                const std::optional<torch::Tensor>& unmapped_topk_idx,
                const std::optional<torch::Tensor>& force_random,
                const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
-               bool round_logits_to_bf16) {
+               bool round_logits_to_bf16, bool low_smem_tile) {
     constexpr int kHiddenAlignment = 256, kNumMaxTopk = 32;
     const auto [num_tokens, hidden] = get_shape<2>(x);
     // Check the original dimensions before using narrowed values.
@@ -163,7 +164,7 @@ bf16_mega_gate(const torch::Tensor& x,
     ppu0010_bf16_mega_gate(x, weight, bias, image_bias, image_token_mask, mask, fix_routing_mask, force_random,
                        routing_args, num_tokens, hidden, num_routed_experts, num_topk,
                        use_shared_as_routed, num_shared_experts, scoring_func,
-                       false, round_logits_to_bf16);
+                       false, round_logits_to_bf16, low_smem_tile);
     return {topk_idx, topk_weights};
 }
 
@@ -183,7 +184,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt,
           py::arg("out") = std::nullopt,
-          py::arg("round_logits_to_bf16") = false);
+          py::arg("round_logits_to_bf16") = false,
+          py::arg("low_smem_tile") = false);
 }
 
 } // namespace deep_gemm::mega_gate

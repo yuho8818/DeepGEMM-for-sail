@@ -138,7 +138,7 @@ inline MegaGateConfig finish_config(MegaGateConfig config, int tokens, int hidde
 
 inline MegaGateConfig get_ppu0015_mega_gate_config(int tokens, int hidden, int experts, int num_sms,
         int topk, bool single_producer, const mega_gate_layout::KernelArgs& a,
-        mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16) {
+        mega_gate_layout::ScoreFunc score, bool round_logits_to_bf16, bool low_smem_tile = false) {
     const auto& hw = PpuHwParams::instance();
     DG_HOST_ASSERT(tokens > 0 && hidden > 0 && experts > 0 && experts <= mega_gate_layout::kMaxRoutedExperts);
     DG_HOST_ASSERT(num_sms > 0 && topk >= 0 && topk <= 32 && hidden % 64 == 0);
@@ -154,6 +154,22 @@ inline MegaGateConfig get_ppu0015_mega_gate_config(int tokens, int hidden, int e
     const int items = plain_softmax && !round_logits_to_bf16 ? 3 : 8;
     const bool deterministic = heuristics_runtime->get_deterministic_algorithms() || single_producer;
     const bool can_split = !deterministic && hidden >= 2048 && hidden % 128 == 0;
+    // The two measured split-K tiles each launch 24 blocks and leave at least
+    // half of the shared memory available for a concurrent packed projection.
+    const bool verify = tokens == 128 && experts == 384 && topk == 6;
+    const bool draft = tokens == 192 && experts == 128 && topk == 3;
+    if (low_smem_tile && num_sms == 39 && hidden == 5120 && (verify || draft) &&
+        can_split && full_scores && !wide && !round_logits_to_bf16 &&
+        score == mega_gate_layout::kSqrtSoftplusScore && !a.image_token_mask &&
+        !a.fix_routing_mask && !a.routing.num_shared_experts) {
+        constexpr int bn = group / 2, bk = 128, wm = 16, wn = 16, stages = 3, sk = 2;
+        const int bm = verify ? 64 : 32;
+        const auto smem = checked_tile_smem<89>(hidden, bm, bn, bk, wm, wn, 1, stages, sk);
+        if (std::get<0>(smem) > 0 && std::get<0>(smem) <= budget / 2)
+            return finish_config<89>({{num_sms, bm, bn, bk, wm, wn, stages, smem},
+                                      sk, 1, padded_experts_for_tile(experts, bn), 0},
+                                     tokens, hidden, experts, num_sms, topk, full_scores, deterministic);
+    }
     const TileGrid grid{tokens, experts};
     const auto rows = [&](int producers, int step = 32, int resident = 1) {
         return align(ceil_div(tokens, std::max(1, resident * num_sms / producers)), step);

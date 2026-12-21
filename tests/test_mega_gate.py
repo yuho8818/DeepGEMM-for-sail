@@ -663,7 +663,30 @@ def test_mega_gate_sigmoid_infinite_logits() -> None:
         deep_gemm.use_deterministic_algorithms(False)
 
 
+def test_mega_gate_packed_overlap() -> None:
+    for rows, experts, k in ((128, 384, 6), (192, 128, 3), (64, 384, 6), (96, 128, 3)):
+        inputs = make_inputs(rows, 5120, experts, with_mask=True, with_physical_map=False)
+        baseline, candidate = (make_outputs(inputs, num_topk=k) for _ in range(2))
+        # Separate ranking scores so small split-K differences cannot change ties.
+        inputs['bias'].copy_(torch.arange(experts, device='cuda') * 10.)
+        for random in (None, inputs['mask']):
+            kwargs = dict(num_topk=k, num_shared_experts=0, force_random=random)
+            run_mega_gate(inputs, candidate, low_smem_tile=True, **kwargs)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                run_mega_gate(inputs, candidate, low_smem_tile=True, **kwargs)
+            for _ in range(3):
+                inputs['x'].normal_()
+                inputs['mask'].logical_not_()
+                run_mega_gate(inputs, baseline, **kwargs)
+                graph.replay()
+                assert torch.equal(candidate['topk_idx'], baseline['topk_idx'])
+                torch.testing.assert_close(candidate['topk_weights'], baseline['topk_weights'],
+                                           rtol=1e-4, atol=1e-5)
+
+
 if __name__ == '__main__':
+    test_mega_gate_packed_overlap()
     test_mega_gate_sigmoid_bn288()
     test_mega_gate_sigmoid_routing_controls()
     test_mega_gate_softmax_routing_controls()

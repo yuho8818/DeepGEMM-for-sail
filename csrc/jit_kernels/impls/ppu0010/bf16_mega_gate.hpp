@@ -112,7 +112,7 @@ inline void ppu0010_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& 
         const std::optional<torch::Tensor>& fix_routing_mask, const std::optional<torch::Tensor>& force_random,
         const mega_gate_layout::RoutingArgs& routing, int tokens, int hidden, int experts, int topk,
         bool use_shared_as_routed, int num_shared_experts, const std::string& scoring_func,
-        bool single_producer = false, bool round_logits_to_bf16 = false) {
+        bool single_producer = false, bool round_logits_to_bf16 = false, bool low_smem_tile = false) {
     using namespace mega_gate_layout;
     DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16u == 0u);
     DG_HOST_ASSERT(reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16u == 0u);
@@ -131,7 +131,7 @@ inline void ppu0010_bf16_mega_gate(const torch::Tensor& x, const torch::Tensor& 
     const auto config = get_ppu_arch() == AC_PPU0010 && !single_producer
         ? mega_gate::get_ppu0010_mega_gate_config(tokens, hidden, experts, sms, topk, kernel_args, score)
         : mega_gate::get_ppu0015_mega_gate_config(tokens, hidden, experts, sms, topk, single_producer,
-                                               kernel_args, score, round_logits_to_bf16);
+                                               kernel_args, score, round_logits_to_bf16, low_smem_tile);
     const auto& [num_sms, m, n, k, wm, wn, stages, smem] = config.gemm;
     const int blocks = (tokens + m - 1) / m;
     const int padded_experts = config.aligned_experts, producers = config.producers;
