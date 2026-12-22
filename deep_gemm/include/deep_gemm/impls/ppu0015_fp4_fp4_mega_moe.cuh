@@ -36,11 +36,18 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool AdaptiveRows = false,
           int CopyLoadBudget = 16,
           bool L2OverlapPrologue = false,
-          int L2PipelineSlots = 0>
+          int L2PipelineSlots = 0,
+          bool RegisterPipeline = false, bool OverlapScatter = false, int NumSms = 0>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
+    static constexpr bool kRegisterActivation = RegisterPipeline && kIsLinear1;
+    static constexpr bool kStagger = kRegisterActivation && Groups + CopyBlocks <= NumSms && Ranks > 2;
+    static constexpr bool kRotate = kStagger && BK == 128 && Stages == 3;
+    static constexpr bool kPartialScatter = RegisterPipeline && WarpPipeline && !OverlapScatter && BM == 128;
+    static constexpr bool kDeferEpilogue = kRegisterActivation || OverlapScatter || kPartialScatter;
+    static constexpr bool kBalanceScatterTail = RegisterPipeline && WarpPipeline && !OverlapScatter;
     static_assert(!WarpPipeline || (!kIsLinear1 && BN == 256 && WN == 64 && N % BN == 0 &&
                   ((BM == 64 && BK == 64 && WM == 32 && (Stages == 3 || Stages == 4)) ||
                    (BM == 128 && BK == 128 && WM == 64 && Stages == 3))),
@@ -61,13 +68,14 @@ struct MegaMoEMxfp4Kernel {
         Arch, cutlass::float4_t, false, Int<BN>, Int<BK>, true>;
 
     static constexpr int kScaleCols = BK / 32;
+    // BM288 uses a linear scale load. Only instantiate a legal panel for the unused fallback.
     template <int Rows>
     using PanelScale = cutlass::gemm::config::DefaultGemm_AIU_Operand<
-        Arch, uint16_t, true, Int<cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
+        Arch, uint16_t, true, Int<Rows == 288 ? 32 : cute::max(Rows, 16)>, Int<kScaleCols>, true, 0, false>;
 
     // Merge when the busier scale warp saves at least one AIU load per MMA K step.
     static constexpr int kMaxPanelLoads = cute::max(PanelScale<BM>::InstNum, PanelScale<BN>::InstNum);
-    static constexpr bool kUseLinearScales = kIsLinear1 && kMaxPanelLoads > kScaleCols;
+    static constexpr bool kUseLinearScales = kIsLinear1 && !RegisterPipeline && kMaxPanelLoads > kScaleCols;
 
     template <int Rows>
     struct LinearScale {
@@ -108,17 +116,21 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads, kDirectScatter>;
+        WarpPipeline, AdaptiveRows, kIsLinear1 || kSplitL2Loads,
+        kDirectScatter, RegisterPipeline, RegisterPipeline && WarpPipeline, kRotate, kPartialScatter ? 0 : 1>;
 
     template <int Rows>
     using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
-    using BaseMainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+    using BaseMainloop = MainloopFor<
+        std::conditional_t<RegisterPipeline, LinearScale<BM>, ScaleOperand<BM>>,
+        std::conditional_t<RegisterPipeline && WarpPipeline, LinearScale<BN>, ScaleOperand<BN>>>;
     using Mainloop = std::conditional_t<
         L2OverlapPrologue,
         cutlass::gemm::collective::CollectiveMmaScaleFp4OverlapPrologue<BaseMainloop>,
         BaseMainloop>;
 
-    static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE;
+    // The register pipeline already owns next-tile scheduling and slot rotation.
+    static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE && !RegisterPipeline;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -156,9 +168,11 @@ struct MegaMoEMxfp4Kernel {
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
-        Ranks, CopyBlocks, KTilesPerFlag, TopK>;
+        Ranks, CopyBlocks, KTilesPerFlag, TopK,
+        RegisterPipeline && !kIsLinear1 ? 8 : 2, kRegisterActivation, kBalanceScatterTail>;
     struct Kernel {
-        static constexpr bool kWaitByRank = Ranks <= 32 && !HasReplicas;
+        static constexpr bool kWaitByRank =
+            Ranks <= 32 && !HasReplicas && !(WarpPipeline && (RegisterPipeline || OverlapScatter));
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -192,7 +206,8 @@ struct MegaMoEMxfp4Kernel {
             typename Mainloop::SharedStorage mainloop;
             typename Epilogue::SharedStorage epilogue;
             // Fused dispatch still uses the host's padded shared memory budget.
-            typename MainloopFor<PanelScale<BM>, PanelScale<BN>>::SharedStorage dispatch;
+            typename std::conditional_t<RegisterPipeline, BaseMainloop,
+                MainloopFor<PanelScale<BM>, PanelScale<BN>>>::SharedStorage dispatch;
         };
         struct PipelineStorage {
             typename Mainloop::SharedStorage mainloop;
@@ -218,7 +233,7 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
                     publish_stage1_routes<Scheduler, MaxThreadsPerBlock, SharedStorageSize, Routes, true>(
                         scheduler_params, smem_buf, generation, capacity);
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
+                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock, kStagger>(
                     scheduler_params, signals, smem_buf, generation, capacity);
 
                 // Keep the original SFA assignments. Borrow compute CTAs after SFA
@@ -226,14 +241,14 @@ struct MegaMoEMxfp4Kernel {
                 if (blockIdx.x < CopyBlocks + 2) {
                     const uint32_t blocks = scheduler_params.copy_grouped_layout[0];
                     uint32_t extra = 0;
-                    if (blocks > CopyBlocks &&
+                    if (!kStagger && blocks > CopyBlocks &&
                         uint64_t((blocks - 1) / CopyBlocks) * gridDim.x >= uint64_t(blocks) * Scheduler::kNumNBlocks) {
                         // The second helper must remove another pass.
                         extra = 1 + (gridDim.x > CopyBlocks + 1 &&
                             (blocks - 1) / (CopyBlocks + 2) < (blocks - 1) / (CopyBlocks + 1));
                     }
                     if (blockIdx.x < CopyBlocks + extra) {
-                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK, CopyLoadBudget>(
+                        mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, TopK, CopyLoadBudget, kStagger>(
                             scheduler_params, blocks, smem_buf, generation, capacity,
                             [](uint32_t, bool) {}, extra);
                     }
@@ -397,6 +412,137 @@ struct MegaMoEMxfp4Kernel {
                 CUTLASS_PRAGMA_UNROLL
                 for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
                     __ppu_barrier_sync(Epilogue::kFreeBarrier + slot, kWriterThreads);
+            } else if constexpr (kDeferEpilogue) {
+                Mma tiled_mma;
+                Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
+                // The next tile can reuse shared memory while the previous
+                // accumulator is still live. Drain the last tile after the loop.
+                uint32_t prev_rows = 0, prev_m = 0, prev_n = 0;
+                auto prev_output = epilogue_params;
+                auto finish_epilogue = [&]() {
+                    if (prev_rows == 0) return;
+                    if constexpr (kPartialScatter) {
+                        Epilogue producer{epilogue_params, shared.epilogue};
+                        producer.template produce<Sliced, 3, 4>(TileShape{}, prev_m, accum, tiled_mma, tid,
+                                                        epilogue_smem, prev_rows, sequence);
+                    } else if constexpr (OverlapScatter) {
+                        Epilogue producer{epilogue_params, shared.epilogue};
+                        producer.template produce<Sliced>(TileShape{}, prev_m, accum, tiled_mma, tid, epilogue_smem, prev_rows, sequence);
+                    } else if constexpr (kRegisterActivation) {
+                        Epilogue epilogue{prev_output, shared.epilogue};
+                        epilogue(ProblemShape{prev_rows, n, k, 1}, TileShape{}, make_coord(prev_m, prev_n, _, 0),
+                                 accum, tiled_mma, make_tuple(prev_rows - prev_m * BM, n - prev_n * BN, 0),
+                                 tid, epilogue_smem);
+                    }
+                };
+                #pragma clang loop licm(disable)
+                while (true) {
+                    if constexpr (kIsLinear1) {
+                        if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
+                            break;
+                    } else if constexpr (kPrefetchStages > 0) {
+                        if (!more) break;
+                    } else if (!scheduler.fetch_next_work(m_block, n_block)) {
+                        break;
+                    }
+                    const uint32_t m = scheduler.curr_problem_m();
+                    const auto shape = ProblemShape{m, n, k, 1};
+                    const auto coord = make_coord(m_block, n_block, _, 0);
+                    typename Mainloop::Params tile{};
+                    tile.problem_shape = {m, n, k};
+                    tile.dA = mainloop.dA;
+                    tile.dB = mainloop.dB;
+                    tile.dSFA = mainloop.dSFA;
+                    tile.dSFB = mainloop.dSFB;
+                    if constexpr (kIsLinear1) {
+                        set_l1_inputs(tile, m);
+                    } else {
+                        tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                        tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                    }
+                    if constexpr (HasReplicas) {
+                        int expert = scheduler.problem_index();
+                        const bool is_replica = expert >= replicas.num_master_experts;
+                        if (is_replica) expert -= replicas.num_master_experts;
+                        const auto* weights = is_replica
+                            ? reinterpret_cast<const typename Mainloop::ElementB*>(replicas.weights) : mainloop.ptr_B;
+                        const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
+                        tile.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
+                        tile.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
+                    } else {
+                        tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                        tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                    }
+
+                    if constexpr (kDeferEpilogue) {
+                        BaseMainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, {}, finish_epilogue);
+                        if constexpr (kPartialScatter) {
+                            // Give scatter up to 96 rows now. Retire the remaining 32 after
+                            // issuing the next tile's first load, or on the final drain.
+                            static_assert(kWarpPipelineSlots == 3 && BM == 128);
+                            Epilogue producer{epilogue_params, shared.epilogue};
+                            producer.template produce<Sliced, 0, 3>(TileShape{}, m_block, accum, tiled_mma, tid,
+                                                            epilogue_smem, m, sequence);
+                        }
+                        prev_rows = m;
+                        prev_m = m_block;
+                        if constexpr (kIsLinear1) {
+                            prev_n = n_block;
+                            prev_output = epilogue_params;
+                            prev_output.ptr_D += scheduler.curr_offset_c();
+                            prev_output.ptr_SFD += scheduler.curr_offset_c_scales();
+                        }
+                    } else {
+                        layout::TokenSrcMetadata route{};
+                        if constexpr (kEarlyRoute) {
+                            // Each warp scatters rows warp_id, warp_id + num_warps, ...
+                            const unsigned row = tid / 32 + (tid % 32) * (MaxThreadsPerBlock / 32);
+                            const unsigned mr = m_block * BM + row;
+                            if (row < BM && mr < m)
+                                route = epilogue_params.src_info[scheduler.curr_offset_m() + mr];
+                        }
+                        auto residue = BaseMainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf, pipeline);
+                        auto output = epilogue_params;
+                        if constexpr (kIsLinear1) {
+                            output.ptr_D += scheduler.curr_offset_c();
+                            output.ptr_SFD += scheduler.curr_offset_c_scales();
+                        }
+                        Epilogue epilogue{output, shared.epilogue};
+                        if constexpr (kIsLinear1) {
+                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                        } else if constexpr (WarpPipeline) {
+                            epilogue.template produce<Sliced>(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                        } else {
+                            const uint32_t expert = scheduler.problem_index();
+                            const uint32_t offset = scheduler.curr_offset_m();
+                            if constexpr (kPrefetchStages > 0) {
+                                more = scheduler.fetch_next_work(m_block, n_block);
+                                if (more) {
+                                    const uint32_t rows = scheduler.curr_problem_m();
+                                    tile.problem_shape = {rows, n, k};
+                                    tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                                    tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                                    tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                                    tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                                    BaseMainloop::template compute_tile<kPrefetchStages>(tile, ProblemShape{rows, n, k, 1},
+                                        make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                                    pipeline.preloaded_stages = kPrefetchStages;
+                                }
+                            }
+                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
+                                expert, offset, *scatter_buffer, route);
+                        }
+                    }
+                }
+
+                if constexpr (kDeferEpilogue) finish_epilogue();
+
+                // Only producers drain, including initially-free slots on CTAs without work.
+                if constexpr (WarpPipeline) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
+                        __ppu_barrier_sync(Epilogue::kFreeBarrier + slot, kWriterThreads);
+                }
             } else {
                 auto make_tile = [&](uint32_t m) {
                     typename Mainloop::Params tile{};
@@ -526,7 +672,8 @@ struct MegaMoEMxfp4Kernel {
     };
 
     static_assert(is_supported_megamoe_rank_count(Ranks), "unsupported MegaMoE rank count");
-    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256,
+    static_assert(BM == 16 || BM == 32 || BM == 64 || BM == 128 || BM == 256 ||
+                  (kRegisterActivation && (BM == 192 || BM == 288)),
                   "unsupported MegaMoE block M");
     static_assert(!kIsLinear1 ||
                   (K > 0 && N > 0 && Groups > 0 && N % 64 == 0 &&

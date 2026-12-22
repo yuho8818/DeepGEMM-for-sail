@@ -223,7 +223,7 @@ public:
         sync_slab();
     }
 
-    template <bool Sliced = false, class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
+    template <bool Sliced = false, int First = 0, int Last = -1, class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
     CUTLASS_DEVICE void produce(
             BlockShape block_shape_mnk, uint32_t m_coord,
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
@@ -251,8 +251,10 @@ public:
         constexpr int kSmemM = size<0>(shared_accumulator);
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
 
+        constexpr int end = Last == -1 ? int(size<2>(divided_identity)) : Last;
+        static_assert(0 <= First && First < end && end <= size<2>(divided_identity));
         CUTLASS_PRAGMA_UNROLL
-        for (int step_m = 0; step_m < size<2>(divided_identity); ++step_m) {
+        for (int step_m = First; step_m < end; ++step_m) {
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
             if (subtile_m_begin >= valid_rows) {
                 break;
