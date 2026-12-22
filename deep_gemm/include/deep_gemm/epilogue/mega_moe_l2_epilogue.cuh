@@ -44,7 +44,7 @@ template <
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
     int kScatterWaitKiB = 0,
-    int kPipelineSlots_ = 3>
+    int kPipelineSlots_ = 3, bool kNatural = false>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -188,7 +188,7 @@ public:
         __syncthreads();
     }
 
-    template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
+    template <int First = 0, int Last = -1, class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
     CUTLASS_DEVICE void produce(
             BlockShape block_shape_mnk, uint32_t m_coord,
             cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
@@ -215,8 +215,10 @@ public:
         constexpr int kSmemM = size<0>(shared_accumulator);
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
 
+        constexpr int end = Last == -1 ? int(size<2>(divided_identity)) : Last;
+        static_assert(0 <= First && First < end && end <= size<2>(divided_identity));
         CUTLASS_PRAGMA_UNROLL
-        for (int step_m = 0; step_m < size<2>(divided_identity); ++step_m) {
+        for (int step_m = First; step_m < end; ++step_m) {
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
             if (subtile_m_begin >= valid_rows) {
                 break;
@@ -355,7 +357,36 @@ private:
                     }
 
                     const auto* source = &shared_accumulator_stage(row, column);
-                    if constexpr (kVector == 8) {
+                    if constexpr (kNatural) {
+                        // b32xN sends word j of lane i to offset 32*j+i.
+                        // Each word holds the two adjacent logical BF16 columns.
+                        uint32_t words[kVector / 2];
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int j = 0; j < kVector / 2; ++j) {
+                            const int col = 2 * (thread_idx % 32) + j * 64;
+                            const auto* ptr = &shared_accumulator_stage(row, col);
+                            if constexpr (kWarpPipeline) {
+                                words[j] = *reinterpret_cast<const uint32_t*>(ptr);
+                            } else {
+                                const float2 x = *reinterpret_cast<const float2*>(ptr);
+                                const auto pair = DG_FLOATS2BF162_RN(x.x, x.y);
+                                words[j] = *reinterpret_cast<const uint32_t*>(&pair);
+                            }
+                        }
+                        if constexpr (kVector == 8) {
+                            const uint4 packet = {words[0], words[1], words[2], words[3]};
+                            if (destination_rank == scatter_buffer.rank_idx)
+                                __ppu_global_stbl_bulk_b32x4(destination, packet);
+                            else
+                                __ppu_remote_store_bulk_volatile_b32x4(destination, packet);
+                        } else {
+                            const uint2 packet = {words[0], words[1]};
+                            if (destination_rank == scatter_buffer.rank_idx)
+                                __ppu_global_stbl_bulk_b32x2(destination, packet);
+                            else
+                                __ppu_remote_store_bulk_volatile_b32x2(destination, packet);
+                        }
+                    } else if constexpr (kVector == 8) {
                         union {
                             __ppu_bfloat162 bf16[4];
                             int4 packed;
@@ -440,7 +471,7 @@ __device__ __forceinline__ int4 moe_reduce_load(
 }
 
 template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kNatural = false>
 __device__ __forceinline__ void moe_reduce_token(
         const __ppu_bfloat16* __restrict__ input,
         __ppu_bfloat16* __restrict__ output,
@@ -484,7 +515,19 @@ __device__ __forceinline__ void moe_reduce_token(
         }
         auto* dst = output + static_cast<int64_t>(token) * kHidden + column;
         if constexpr (!kPaired128) {
-            tix::store_bf16x8<kOutputAligned>(dst, packed_output);
+            if constexpr (kNatural) {
+                const unsigned lane = threadIdx.x % 32;
+                if constexpr (kOutputAligned) {
+                    const auto payload = *reinterpret_cast<const uint4*>(&packed_output);
+                    __ppu_global_stbl_bulk_b32x4(dst - lane * 8, payload);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        dst[64*(j/2)+(j&1)-int(lane)*6] = reinterpret_cast<const __ppu_bfloat16*>(&packed_output)[j];
+                }
+            } else {
+                tix::store_bf16x8<kOutputAligned>(dst, packed_output);
+            }
         } else {
             dst -= (threadIdx.x % 32) * 4;
             #pragma unroll
@@ -501,7 +544,7 @@ __device__ __forceinline__ void moe_reduce_token(
 
 // GEMM2 scatter completes peer synchronization before this weighted reduction.
 template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
-          int kThreads, int kColumnSplits = 1>
+          int kThreads, int kColumnSplits = 1, bool kNatural = false>
 __device__ __forceinline__ void moe_reduce_impl(
         const __ppu_bfloat16* __restrict__ input,
         const int64_t* __restrict__ topk_indices,
@@ -536,7 +579,7 @@ __device__ __forceinline__ void moe_reduce_impl(
             weights[index] = __ldg(topk_weights + token * kTopK + index);
             wide_slots[index] = is_wide(expert_ids[index]);
         }
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kNatural>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
         return;
     }
@@ -557,17 +600,17 @@ __device__ __forceinline__ void moe_reduce_impl(
 
     // Skip invalid slots before loading scatter data, even when their weight is zero.
     if (all_valid) {
-        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kNatural>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     } else {
-        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits, kNatural>(
             input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
     }
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.
 template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThreads,
-          int kColumnSplits = 1, int kReduceGroupThreads = 0>
+          int kColumnSplits = 1, int kReduceGroupThreads = 0, bool kNatural = false>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
         __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
@@ -586,7 +629,7 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     auto reduce = [&](auto paired, uint64_t wide_writers) {
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
-            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
+            moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits, kNatural>(
                 input, ids, weights, output, token_capacity, local_experts,
                 work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
         }

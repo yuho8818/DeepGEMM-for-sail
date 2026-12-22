@@ -71,7 +71,9 @@ template <
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
   bool RegisterActivation = false,
-  bool CompactScatter = false>
+  bool CompactScatter = false,
+  bool StartLast = false,
+  int FinishStage = 1>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -279,6 +281,7 @@ struct CollectiveMmaScaleFp4
 
   struct FusedDispatchArguments : ArgumentsBase {
     volatile uint32_t* copy_ready_flags = nullptr;
+    volatile uint32_t* copy_helper = nullptr;
     uint32_t generation = 0;
     uint32_t copy_k_tiles_per_flag = 0;
     volatile uint32_t* sfa_ready_flags = nullptr;
@@ -555,6 +558,10 @@ struct CollectiveMmaScaleFp4
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          // Each half has its own generation and stripe. Never consume a
+          // single publication as completion of the full 256-row tile.
+          if (params_.copy_helper)
+            deep_gemm::comm::wait_copy_stripe(params_.copy_helper, ks_generation, stripe_ready);
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }
@@ -599,18 +606,24 @@ struct CollectiveMmaScaleFp4
       }
     };
 
+    // Rotate A, B and both scale arrays together. The hot loop
+    // still advances each stage by one.
+    constexpr int first = StartLast ? DispatchPolicy::Stages - 1 : 0;
     // Start async loads for all pipes but the last
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        int slot = first + k_pipe;
+        if (slot >= DispatchPolicy::Stages) slot -= DispatchPolicy::Stages;
+        copy_to_tsm(slot, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
       cp_async_fence();
       if constexpr (!std::is_same_v<Finish, decltype(nullptr)>) {
-        // Let the first two async groups run while retiring the previous tile.
-        if (k_pipe == 1) {
+        // Retire the previous tile after the requested async group is in flight.
+        static_assert(FinishStage >= 0 && FinishStage < DispatchPolicy::Stages);
+        if (k_pipe == FinishStage) {
           finish();
           clear(accum);
         }
@@ -699,9 +712,9 @@ struct CollectiveMmaScaleFp4
     //
 
     // Current pipe index in smem to read from
-    int smem_pipe_read  = 0;
+    int smem_pipe_read  = first;
     // Current pipe index in smem to write to
-    int smem_pipe_write = 0;
+    int smem_pipe_write = first;
 
     Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
     Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
@@ -723,8 +736,8 @@ struct CollectiveMmaScaleFp4
       // Prefetch the first rmem from the first k-tile
       copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
-      sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
-      sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
+      sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, first);
+      sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, first);
     }
 
     // Wrapping the K loop in a lambda changes HGCC register allocation

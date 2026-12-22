@@ -35,7 +35,8 @@ template <
       kEpilogueVariant == deep_gemm::EpilogueType::SiluAndMulStepPostQuantFp4
           ? deep_gemm::GatedActivation::SwiGLUStep : deep_gemm::GatedActivation::SwiGLU,
       kApplySwigluLimit>,
-  bool RegisterActivation = false
+  bool RegisterActivation = false,
+  bool PackedRows = false
 >
 class EpilogueSiluAndMulPostQuant: public DefaultEpilogueNoTsm<StrideC_, StrideD_, ThreadEpilogueOp_, EpilogueSchedule_, IsAlignedN>{
 public:
@@ -375,6 +376,85 @@ public:
     // removes one taken branch per unrolled step and lets the body be emitted only once.
     const int rows_left = get<0>(residue_mnk) - warp_idx;
     const int num_iter_m = rows_left <= 0 ? 0 : min(WARP_ITER_NUM_M, cute::ceil_div(rows_left, WARP_NUM));
+
+    if constexpr (PackedRows && !IsNBoundary) {
+      static_assert((BlockNAct == 128 || BlockNAct == 64) && TSM_PADDING % 4 == 0);
+      if constexpr (BlockNAct == 64) {
+        constexpr int lanes_per_row = BlockNAct / 8;
+        constexpr int rows_per_warp = 32 / lanes_per_row;
+        const int column = lane_idx % lanes_per_row;
+        __syncthreads();
+        #pragma unroll 1
+        for (int m = 0; m < num_iter_m; m += rows_per_warp) {
+          // An inactive row reads a live row to keep full-warp shuffles defined.
+          const int step = m + lane_idx / lanes_per_row;
+          const bool valid = step < num_iter_m;
+          const int row = warp_idx + (valid ? step : m) * WARP_NUM;
+          const auto* row_ptr = smem_act_tensor_ptr + row * quant_layout_stride_warp_m;
+          const auto* vectors = reinterpret_cast<const float4*>(row_ptr) + column * 2;
+          const float4 x = vectors[0], y = vectors[1];
+          auto peak_bits = [](const float4& q) {
+            const uint32_t a = __float_as_uint(fabsf(q.x));
+            const uint32_t b = __float_as_uint(fabsf(q.y));
+            const uint32_t c = __float_as_uint(fabsf(q.z));
+            const uint32_t d = __float_as_uint(fabsf(q.w));
+            const uint32_t ab = a > b ? a : b, cd = c > d ? c : d;
+            return ab > cd ? ab : cd;
+          };
+          const uint32_t ax = peak_bits(x), ay = peak_bits(y);
+          uint32_t bits = ax > ay ? ax : ay;
+          #pragma unroll
+          for (int delta = 2; delta; delta >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, bits, delta);
+            bits = bits > other ? bits : other;
+          }
+          const uint32_t scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(bits);
+          const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+          const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, scale, 4);
+          auto pack_fp4 = [&](const float4& q) {
+            const uint16_t lo = deep_gemm::epilogue::quant::fp4_pair(q.y * inv, q.x * inv);
+            const uint16_t hi = deep_gemm::epilogue::quant::fp4_pair(q.w * inv, q.z * inv);
+            return uint16_t(lo | (hi << 8));
+          };
+          const uint16_t a = pack_fp4(x), b = pack_fp4(y);
+          if (valid && column == 0)
+            gSFD_ptr[row] = (scale >> 23) | ((adjacent >> 23) << 8);
+          auto* dst = reinterpret_cast<uint32_t*>(gD_ptr + row * out_quant_layout_stride_warp_m);
+          if (valid) dst[column] = uint32_t(a) | (uint32_t(b) << 16);
+        }
+      } else {
+        // A warp owns one row. Eight adjacent lanes scale one MXFP4 group.
+        const int column = lane_idx;
+        __syncthreads();
+        #pragma unroll 1
+        for (int m = 0; m < num_iter_m; ++m) {
+          const int row = warp_idx + m * WARP_NUM;
+          const auto* row_ptr = smem_act_tensor_ptr + row * quant_layout_stride_warp_m;
+          const float4 x = reinterpret_cast<const float4*>(row_ptr)[column];
+          uint32_t a = __float_as_uint(fabsf(x.x));
+          uint32_t b = __float_as_uint(fabsf(x.y));
+          uint32_t c = __float_as_uint(fabsf(x.z));
+          uint32_t d = __float_as_uint(fabsf(x.w));
+          uint32_t ab = a > b ? a : b, cd = c > d ? c : d;
+          uint32_t bits = ab > cd ? ab : cd;
+          #pragma unroll
+          for (int delta = 4; delta; delta >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, bits, delta);
+            bits = bits > other ? bits : other;
+          }
+          const uint32_t scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(bits);
+          const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+          const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, scale, 8);
+          const uint16_t lo = deep_gemm::epilogue::quant::fp4_pair(x.y * inv, x.x * inv);
+          const uint16_t hi = deep_gemm::epilogue::quant::fp4_pair(x.w * inv, x.z * inv);
+          if ((column & 15) == 0)
+            gSFD_ptr[row + (column >> 4) * SFM] = (scale >> 23) | ((adjacent >> 23) << 8);
+          auto* dst = reinterpret_cast<uint16_t*>(gD_ptr + row * out_quant_layout_stride_warp_m);
+          dst[column] = lo | (hi << 8);
+        }
+      }
+      return;
+    }
 
     // 4.1 store predicates are loop invariant along M, hoist them out of the quant loop
     const bool is_store_lane = (lane_idx % 2 == 0);
