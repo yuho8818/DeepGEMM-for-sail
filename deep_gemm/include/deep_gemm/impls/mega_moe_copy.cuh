@@ -325,7 +325,8 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    static_assert(Parts == 1 || (Parts == 2 && BlockM == 128));
+    static_assert(Parts == 1 || (Parts == 2 && BlockM % 32 == 0 &&
+                   PairCount > 0 && HelperStart >= PairCount));
     const uint32_t part = Parts == 2 && blockIdx.x >= HelperStart ? 1u : 0u;
     for (uint32_t mb = blockIdx.x - part * HelperStart; mb < total_m_blocks; mb += num_copy) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];

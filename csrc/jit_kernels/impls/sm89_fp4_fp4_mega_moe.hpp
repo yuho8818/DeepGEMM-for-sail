@@ -88,16 +88,12 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
-        const bool decode_256 = !kIsLinear1 && Ranks == 8 && a.topk == 6 && a.tokens == 256 &&
-            info.num_groups == 7 && info.n == 5120 && info.k == 1152 && info.num_sms == 39 &&
-            info.warp_pipeline && info.block_m == 128 && info.block_n == 256 && info.block_k == 128 &&
-            !a.register_pipeline && !a.overlap_scatter && !a.split_sync;
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_TRIM_M {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -109,14 +105,14 @@ static void __instantiate_kernel() {{
 )", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
             static_cast<int>(info.trim_mma_rows),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
-            Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
+            Ranks, info.num_sms, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
             a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
-            info.l2_overlap_prologue, info.l2_pipeline_slots, a.register_pipeline, a.overlap_scatter, decode_256,
+            info.l2_overlap_prologue, info.l2_pipeline_slots, a.register_pipeline, a.overlap_scatter,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -245,6 +241,11 @@ static void launch_linear1(
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
         args.register_pipeline = register_pipeline;
+        // Override the token scan only if each peer can get multiple CTAs.
+        if (!split_sync && !register_pipeline && args.launch_info.n == 4608 &&
+            args.launch_info.k == 2560 && config.block_m == 256 && config.block_n == 256 &&
+            config.block_k == 128 && config.num_sms > 2 * Ranks && num_topk == 6)
+            args.launch_info.routes = Stage1RoutePolicy::PerPeer;
         launch_gemm<Runtime>(args, expected_m);
     };
 
