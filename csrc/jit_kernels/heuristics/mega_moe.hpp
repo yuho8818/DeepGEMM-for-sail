@@ -13,6 +13,7 @@
 #include <tuple>
 #include "adaptive_tile_selector.hpp"
 #include "common_fp4.hpp"
+#include <deep_gemm/common/types.cuh>
 #include <deep_gemm/layout/dispatch_layout.cuh>
 #include <deep_gemm/epilogue/gated_activation.cuh>
 
@@ -57,6 +58,7 @@ struct MegaMoEPhaseConfig {
 
 struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
+    bool trim_mma_rows = false;
 };
 
 static constexpr int fp4_pre_dispatch_threads(int hidden) {
@@ -90,7 +92,10 @@ static Stage1RoutePolicy select_stage1_routes(
     return token_waves_fit && !spread_peer_work ? Stage1RoutePolicy::PerToken : Stage1RoutePolicy::PerPeer;
 }
 
-struct MegaMoEL2Config : MegaMoEPhaseConfig {};
+struct MegaMoEL2Config : MegaMoEPhaseConfig {
+    bool warp_pipeline = false;
+    bool overlap_scatter = false;
+};
 
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
@@ -204,7 +209,9 @@ static int select_l1_copy_blocks(
         return std::min({2, 3, 4, 6}, [&](int a, int b) { return score(a) < score(b); });
     }
 
-    int best_ncb = 3;
+    // The fused grid must leave at least one CTA for compute.
+    DG_HOST_ASSERT(config.num_sms >= 2);
+    int best_ncb = std::min(3, config.num_sms - 1);
     int64_t best_cost = INT64_MAX;
     // Visit the existing candidates first; NCB2 must strictly reduce cost.
     for (const int ncb : {3, 4, 6, 2}) {
@@ -380,6 +387,103 @@ static MegaMoEL2Config get_l2_config(
     config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
                                 16 * config.block_n * static_cast<int>(sizeof(float)));
     return {config};
+}
+
+// A contiguous scale transfer has no padding between its 64-row panels.
+static int fp4_scale_padding(int rows, int stages) {
+    const auto [padding, tail] = deep_gemm_fp4_common::get_sf_padding(rows);
+    return stages * padding - tail;
+}
+
+// Reserve the same BF16 ring as the warp scatter epilogue.
+static MegaMoEL2Config make_warp_scatter_config(
+    MegaMoEPhaseConfig tile, int n, bool compact_scales, bool overlap_scatter) {
+    tile.block_m = scatter_pipeline::kBlockM;
+    tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n, tile.block_k, n, false, false));
+    tile.smem_size += scatter_pipeline::num_slots(overlap_scatter) * scatter_pipeline::kRowsPerSlot *
+                      tile.block_n * sizeof(uint16_t);
+    if (compact_scales)
+        tile.smem_size -= fp4_scale_padding(tile.block_m, tile.num_stages) +
+                          fp4_scale_padding(tile.block_n, tile.num_stages);
+    return {tile, true, overlap_scatter};
+}
+
+static constexpr int kMaxRegisterBlockM = 288;
+static constexpr int kMinRegisterRows = 32;
+static constexpr int kRegisterCopyBlocks = 4;
+
+static constexpr bool is_flash_prefill_ep(int ranks) {
+    return ranks == 4 || ranks == 8;
+}
+
+static bool use_fp4_register_pipeline(int ranks, int groups, int masters, int topk,
+                                      int hidden, int intermediate, int tokens, int num_sms) {
+    if (num_sms <= kRegisterCopyBlocks || topk != 6 || hidden != 5120 || intermediate != 2304)
+        return false;
+    // Use logical experts for the workload threshold. Tile sizing uses the
+    // physical expert count, including separate replica slots.
+    if (is_flash_prefill_ep(ranks))
+        return masters * ranks == 384 && int64_t(tokens) * topk >= 64 * masters && tokens <= 32768;
+    if (groups != masters)
+        return false;
+    // EP32 can include redundant experts packed with the local weights.
+    const int64_t rows = int64_t(tokens) * topk / groups;
+    return ranks == 32 && rows >= kMinRegisterRows && rows <= 2 * kMaxRegisterBlockM;
+}
+
+static CopyTile select_register_tile(int rows, bool prefill) {
+    // For prefill, fit the narrowest tile into the same number of M
+    // blocks as BM288. Keep the one/two-block estimate for decode.
+    const int blocks = prefill ? ceil_div(rows, kMaxRegisterBlockM)
+        : (rows + 0.5 * std::sqrt(rows) <= kMaxRegisterBlockM ? 1 : 2);
+    constexpr CopyTile candidates[] = {
+        {128, 256,  64, 64, 64, 4},
+        {192, 256, 128, 48, 64, 3},
+        {256, 256, 128, 64, 64, 3},
+    };
+    for (const auto& tile : candidates) {
+        // Reserve 1/8 of one prefill tile for variation in expert loads.
+        const int margin = prefill ? tile.bm / 8 : tile.wm / 2;
+        if (rows + margin <= blocks * tile.bm)
+            return tile;
+    }
+    return {kMaxRegisterBlockM, 256, 128, 48, 64, 3};
+}
+
+static MegaMoEConfig get_register_pipeline_config(
+    int num_ranks, int num_experts_per_rank,
+    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool has_replicas) {
+    const int n = intermediate_hidden * 2, k = hidden / 2;
+    // expected_expert_rows includes one extra row for the generic selector.
+    const int rows = expected_m - 1;
+    const bool prefill = is_flash_prefill_ep(num_ranks);
+    const auto [bm, bn, bk, wm, wn, stages] = select_register_tile(rows, prefill);
+    const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, wm, wn, bk, n, false, false)) - fp4_scale_padding(bm, stages);
+    // With separate replicas, partial expert tiles are common. For the
+    // three-fragment tile, publish each packed row once and leave one
+    // more CTA for the direct compute waves.
+    const bool replica_prefill = prefill && has_replicas && wm == 48;
+    // At EP32, skip work only if the expected load fits in two of the
+    // three interleaved fragments. Publish one stripe per pipeline stage
+    // so these shorter tiles can start before the whole row arrives.
+    const bool short_decode = num_ranks == 32 && wm == 48 && 3 * rows <= 2 * bm;
+    const int ktpf = replica_prefill ? k / bk
+                   : short_decode ? ceil_div(k, stages * 512) * (512 / bk)
+                                  : aligned_copy_ktpf(k, bk, 16);
+    const int copy_blocks = replica_prefill ? kRegisterCopyBlocks - 1 : kRegisterCopyBlocks;
+    const MegaMoEL1Config l1{{num_sms, bm, bn, bk, wm, wn, stages, smem},
+                             copy_blocks, ktpf, replica_prefill || short_decode};
+    DG_HOST_ASSERT(smem <= deep_gemm_fp4_common::kPpuSmemCapacity &&
+                   fused_tile_fits(l1, num_ranks, num_experts_per_rank));
+
+    constexpr int block_m = scatter_pipeline::kBlockM;
+    // Prefill overlaps writeback but keeps the default scale layout and M ordering.
+    const bool overlap_scatter = prefill || rows + 2 * std::sqrt(rows) <= 3 * block_m;
+    const auto l2 = make_warp_scatter_config(
+        {num_sms, block_m, 256, 128, 64, 64, 3, 0}, hidden, num_ranks == 32, overlap_scatter);
+    return {l1, l2};
 }
 
 static MegaMoEConfig get_mega_moe_config(

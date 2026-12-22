@@ -52,6 +52,7 @@ public:
     struct LaunchInfo {
         int n, k, block_m, block_n, block_k, warp_m, warp_n, num_groups, num_stages, num_sms;
         int copy_blocks = 0, k_tiles_per_flag = 0, topk = 1;
+        bool trim_mma_rows = false;
         bool apply_clamp = false, wide_offsets = false, warp_pipeline = false;
         bool has_linear_beta = true;
         bool fast_math = true;
@@ -75,6 +76,7 @@ public:
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
         bool split_sync = false;
+        bool register_pipeline = false, overlap_scatter = false;
     };
 
     static std::string generate_impl(const Args& a) {
@@ -86,13 +88,12 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
-        const auto l2_extra_targs = kIsLinear1 ? std::string{} :
-            fmt::format(", {}, {}", info.l2_overlap_prologue, info.l2_pipeline_slots);
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
+#define DG_MEGAMOE_TRIM_M {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}){}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}, {}, {}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -102,14 +103,16 @@ static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_gemm::{}<{}>);
 }}
 )", static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync),
+            static_cast<int>(info.trim_mma_rows),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
-            Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
+            Ranks, info.num_sms, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.topk,
             info.apply_clamp, info.wide_offsets, info.warp_pipeline,
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), l2_extra_targs,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes),
+            info.l2_overlap_prologue, info.l2_pipeline_slots, a.register_pipeline, a.overlap_scatter,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -199,7 +202,7 @@ static auto make_linear1_args(
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
                         .copy_blocks = config.copy_blocks, .k_tiles_per_flag = config.k_tiles_per_flag,
-                        .topk = num_topk,
+                        .topk = num_topk, .trim_mma_rows = config.trim_mma_rows,
                         .apply_clamp = apply_clamp, .has_linear_beta = has_linear_beta, .fast_math = fast_math,
                         .routes = select_stage1_routes(scheduler.num_source_tokens, Ranks, num_topk, k / 256, config, true)},
         .launch_args = {dim3(1), dim3((config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
@@ -222,7 +225,7 @@ static void launch_linear1(
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     uint8_t* l2_acts, uint16_t* l2_acts_sf, int compact_m, int num_topk,
     const sched::MegaMoESchedulerArguments& scheduler, layout::MegaMoESignals* signals,
-    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync) {
+    const MegaMoEL1Config& config, bool fast_math, int expected_m, bool split_sync, bool register_pipeline) {
     auto launch = [&](auto activation_tag) {
         constexpr auto kind = decltype(activation_tag)::value;
         using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear1, Ranks, kind>;
@@ -237,6 +240,12 @@ static void launch_linear1(
         auto args = make_linear1_args<Ranks, kind>(l1_weights, l1_weights_sf, replicas, num_experts_per_rank, l2_acts, l2_acts_sf,
                                                    compact_m, num_topk, scheduler, signals, activation_params, config, fast_math);
         args.split_sync = split_sync;
+        args.register_pipeline = register_pipeline;
+        // Override the token scan only if each peer can get multiple CTAs.
+        if (!split_sync && !register_pipeline && args.launch_info.n == 4608 &&
+            args.launch_info.k == 2560 && config.block_m == 256 && config.block_n == 256 &&
+            config.block_k == 128 && config.num_sms > 2 * Ranks && num_topk == 6)
+            args.launch_info.routes = Stage1RoutePolicy::PerPeer;
         launch_gemm<Runtime>(args, expected_m);
     };
 
@@ -265,9 +274,11 @@ static auto make_linear2_args(
         config.block_m == 64 && config.block_n == 256 && config.block_k == 64 &&
         config.warp_m == 32 && config.warp_n == 64 && config.num_stages == 4;
     const bool big_wp = config.block_m == 256 && config.block_n == 256;
-    const bool warp_pipeline = small_wp || big_wp;
+    const bool warp_pipeline = config.warp_pipeline || small_wp || big_wp;
     int l2_pipeline_slots = 0;
-    if (small_wp) {
+    if (config.warp_pipeline) {
+        l2_pipeline_slots = scatter_pipeline::num_slots(config.overlap_scatter);
+    } else if (small_wp) {
         l2_pipeline_slots = 2;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             config.num_stages, config.block_m, config.block_n, config.warp_m,
@@ -279,7 +290,8 @@ static auto make_linear2_args(
             config.num_stages, config.block_m, config.block_n, config.warp_m,
             config.warp_n, config.block_k, n, false, false)) + l2_pipeline_slots * 32 * 256 * 2;
     }
-    const bool l2_overlap_prologue = use_l2_pipeline && warp_pipeline && (ceil_div(k, config.block_k) > config.num_stages);
+    const bool l2_overlap_prologue = !config.warp_pipeline && use_l2_pipeline && warp_pipeline &&
+                                     ceil_div(k, config.block_k) > config.num_stages;
     return typename Runtime::Args{
         .kernel_name = "sm89_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
@@ -316,8 +328,15 @@ static void sm89_fp4_fp4_mega_moe(
     const int full_sms = (phase == 4 || phase == 7 || phase == 8)
         ? device_runtime->get_prop()->multiProcessorCount
         : device_runtime->get_num_sms();
-    const auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
-                                            hidden, intermediate_hidden, expected_m, full_sms);
+    // Split execution keeps its original workspace and launch budget.
+    const bool register_pipeline = phase == 0 && activation == GatedActivation::SwiGLU &&
+        use_fp4_register_pipeline(num_ranks, num_experts_per_rank, l1_weights.size(0), num_topk,
+                                  hidden, intermediate_hidden, num_tokens, full_sms);
+    const auto config = register_pipeline
+        ? get_register_pipeline_config(num_ranks, num_experts_per_rank, hidden, intermediate_hidden,
+                                       expected_m, full_sms, l1_replicas.weights != nullptr)
+        : get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                              hidden, intermediate_hidden, expected_m, full_sms);
     const auto& l1_config = config.l1;
     MegaMoEL2Config l2_config = config.l2;
     if (phase == 8) {
@@ -355,6 +374,8 @@ static void sm89_fp4_fp4_mega_moe(
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
         l2_args.split_sync = l2_split_sync;
+        l2_args.register_pipeline = register_pipeline && Ranks == 32;
+        l2_args.overlap_scatter = l2_config.overlap_scatter;
 
         if (phase == 4) {
             l2_args.launch_info.num_sms = full_sms;
@@ -370,7 +391,7 @@ static void sm89_fp4_fp4_mega_moe(
 
         launch_linear1<Ranks>(activation, activation_clamp, situ_beta, situ_linear_beta, activation_alpha,
                               l1_weights, l1_weights_sf, l1_replicas, num_experts_per_rank,
-                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync);
+                              l2_acts, l2_acts_sf, compact_m, num_topk, scheduler, signals, l1_config, fast_math, expected_m, split_sync, register_pipeline);
         if (phase == 7) {
             return;
         }

@@ -33,11 +33,27 @@ struct alignas(16) CopyRankMetadataShared {
     uint64_t row_addr[BlockM];
 };
 
+// Rotate only the remote subsequence. Preserve the original contiguous
+// interval of local rows, which selects the global versus remote load opcode.
+template <uint32_t Ranks>
+__device__ __forceinline__ uint32_t stagger_remote(
+    const uint32_t* prefix, uint32_t rank, uint32_t row) {
+    const uint32_t lo = rank ? prefix[rank - 1] : 0;
+    const uint32_t hi = prefix[rank];
+    if (lo <= row && row < hi) return row;
+    const uint32_t gap = hi - lo;
+    const uint32_t count = prefix[Ranks - 1] - gap;
+    const uint32_t compact = row - (row >= hi ? gap : 0);
+    const uint32_t sum = compact + lo;
+    const uint32_t shifted = sum >= count ? sum - count : sum;
+    return shifted + (shifted >= lo ? gap : 0);
+}
+
 // Turn CTA0's rank prefixes into row addresses. RowBytes is the physical byte stride,
 // including packed FP4 rows.
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t RowBytes,
-          uint32_t TopK, class SchedulerArguments>
+          uint32_t TopK, bool Stagger, class SchedulerArguments>
 __device__ __forceinline__ void build_copy_row_map(
     const SchedulerArguments& sched, uint32_t expert_local,
     uint32_t m_block_in_expert, uint32_t generation, uint32_t capacity,
@@ -55,8 +71,11 @@ __device__ __forceinline__ void build_copy_row_map(
     uint32_t total = metadata.rank_prefix[NumRanks - 1];
     for (uint32_t row = threadIdx.x; row < BlockM && block_begin + row < total;
          row += blockDim.x) {
+        uint32_t source_row = block_begin + row;
+        if constexpr (Stagger)
+            source_row = stagger_remote<NumRanks>(metadata.rank_prefix, sched.sym_buffer.rank_idx, source_row);
         const auto route = load_route_source<NumRanks, TopK>(
-            token_topk, metadata.rank_prefix, expert_local, block_begin + row, capacity);
+            token_topk, metadata.rank_prefix, expert_local, source_row, capacity);
         const uint8_t* source = sched.sym_buffer.map(sched.dispatch_data, route.rank_idx);
         metadata.row_addr[row] = reinterpret_cast<uint64_t>(source) +
             static_cast<uint64_t>(route.token_idx) * RowBytes;
@@ -270,7 +289,8 @@ __device__ __forceinline__ void copy_rank_rows(
 template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
-          uint32_t TopK, class SchedulerArguments, class BeforePublish>
+          uint32_t TopK, uint32_t Parts = 1, uint32_t HelperStart = 0, uint32_t PairCount = 0,
+          bool Stagger = false, class SchedulerArguments, class BeforePublish>
 __device__ void run_copy_block(
     const SchedulerArguments& sched, uint32_t total_m_blocks,
     char* smem_buf, uint32_t generation, uint32_t capacity, BeforePublish before_publish)
@@ -287,7 +307,7 @@ __device__ void run_copy_block(
                   "each K stripe must contain a whole 32-int4 bulk wave");
 
     // Keep this runtime load; constexpr added scalar waits in the EP16 check.
-    uint32_t num_copy = sched.num_copy_blocks;
+    uint32_t num_copy = PairCount ? PairCount : sched.num_copy_blocks;
     // Include the partial tail stripe when publishing readiness.
     constexpr uint32_t kNumStripes =
         math::ceil_div(kRowVectors, kStripeVectors);
@@ -305,11 +325,14 @@ __device__ void run_copy_block(
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
 
-    for (uint32_t mb = blockIdx.x; mb < total_m_blocks; mb += num_copy) {
+    static_assert(Parts == 1 || (Parts == 2 && BlockM % 32 == 0 &&
+                   PairCount > 0 && HelperStart >= PairCount));
+    const uint32_t part = Parts == 2 && blockIdx.x >= HelperStart ? 1u : 0u;
+    for (uint32_t mb = blockIdx.x - part * HelperStart; mb < total_m_blocks; mb += num_copy) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];
-        uint32_t m_block_in_expert = mb - gl.z;
+        uint32_t m_block_in_expert = (mb - gl.z) * Parts + part;
 
-        build_copy_row_map<BlockM, NumRanks, ShapeK, TopK>(
+        build_copy_row_map<BlockM, NumRanks, ShapeK, TopK, Stagger>(
             sched, gl.x, m_block_in_expert, generation, capacity, shared_rank_metadata);
 
         uint64_t row_base = static_cast<uint64_t>(gl.w) +
@@ -336,7 +359,7 @@ __device__ void run_copy_block(
             __syncthreads();
             if (threadIdx.x == 0) {
                 before_publish(gl.x, ks + 1 == kNumStripes);
-                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb),
+                __stbl(const_cast<uint32_t*>(sched.copy_ready_flags + mb * Parts + part),
                        (generation << 3) | (ks + 1u));
             }
         }

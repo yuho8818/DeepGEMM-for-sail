@@ -34,7 +34,9 @@ template <
   class ActivationOp = deep_gemm::GatedActivationOp<
       kEpilogueVariant == deep_gemm::EpilogueType::SiluAndMulStepPostQuantFp4
           ? deep_gemm::GatedActivation::SwiGLUStep : deep_gemm::GatedActivation::SwiGLU,
-      kApplySwigluLimit>
+      kApplySwigluLimit>,
+  bool RegisterActivation = false,
+  bool PackedRows = false
 >
 class EpilogueSiluAndMulPostQuant: public DefaultEpilogueNoTsm<StrideC_, StrideD_, ThreadEpilogueOp_, EpilogueSchedule_, IsAlignedN>{
 public:
@@ -232,6 +234,57 @@ public:
     int warp_base_offset = warp_m_idx * act_layout_stride_warp_m + (lane_idx / 4) * act_layout_stride_thread_m + warp_n_idx * act_layout_stride_warp_n + (lane_idx % 4); // * act_layout_stride_thread_n=1
     auto smem_act_tensor_ptr_per_lane = smem_act_tensor_ptr + warp_base_offset;
     const int act_rows_left = get<0>(residue_mnk) - warp_m_idx * act_rows_per_warp_m;
+    if constexpr (RegisterActivation) {
+      // Four lanes own a group of 32 activations. Pack and transpose their
+      // nibbles in registers so this epilogue can run during the next load.
+      static_assert(BlockN == 256 && WARP_ON_N == 4 && WARP_ITER_N_NUM == 4 && MMA_N == 2 && kIsAlignedN);
+      auto* scales = reinterpret_cast<uint8_t*>(params.ptr_SFD + m_coord * BlockM +
+          (n_coord * 2 + warp_n_idx / 2) * params.shape_m) + warp_n_idx % 2;
+      cute::for_each(make_int_sequence<WARP_ITER_M_NUM>{}, [&](auto wi) {
+        if (wi * act_rows_per_warp_iter_m >= act_rows_left) return;
+        cute::for_each(make_int_sequence<MMA_M>{}, [&](auto mi) {
+          const int row = warp_m_idx * 16 + lane_idx / 4 + wi * act_rows_per_warp_iter_m + mi * 8;
+          float act[8], sig[8], up[8];
+          cute::for_each(make_int_sequence<WARP_ITER_N_NUM>{}, [&](auto wn) {
+            cute::for_each(make_int_sequence<MMA_N>{}, [&](auto ni) {
+              const auto* input = reinterpret_cast<const FragmentAccumulator*>(
+                  accumulators(make_coord(_, mi, ni), wi, wn).data());
+              const int j = wn * 2 + ni;
+              act[j] = ActivationOp::prepare_gate((*input)[0], params.activation);
+              sig[j] = ActivationOp::sigmoid(act[j], params.activation);
+              up[j] = (*input)[1];
+            });
+          });
+          #pragma unroll
+          for (int j = 0; j < 8; ++j)
+            act[j] = ActivationOp::gate_times_sigmoid(act[j], sig[j], params.activation);
+          #pragma unroll
+          for (int j = 0; j < 8; ++j)
+            act[j] = ActivationOp::multiply_up(act[j], up[j], params.activation);
+          float peak = fmaxf(fmaxf(fmaxf(fabsf(act[0]), fabsf(act[1])), fmaxf(fabsf(act[2]), fabsf(act[3]))),
+                             fmaxf(fmaxf(fabsf(act[4]), fabsf(act[5])), fmaxf(fabsf(act[6]), fabsf(act[7]))));
+          peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+          peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+          const auto bits = deep_gemm::epilogue::quant::mxfp4_scale_bits(__float_as_uint(peak));
+          const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(bits);
+          uint32_t packed = 0;
+          #pragma unroll
+          for (int j = 0; j < 4; ++j)
+            packed |= uint32_t(deep_gemm::epilogue::quant::fp4_pair(act[2*j+1] * inv, act[2*j] * inv)) << (8*j);
+          const auto peer = __shfl_xor_sync(0xffffffff, packed, 1);
+          const auto a = __byte_perm(packed, peer, (lane_idx & 1) ? 0x3715 : 0x6240);
+          const auto b = (a & 0xf00ff00fu) | ((a >> 4) & 0x00f000f0u) | ((a << 4) & 0x0f000f00u);
+          const auto c = __shfl_xor_sync(0xffffffff, b, 2);
+          const auto output = __byte_perm(b, c, (lane_idx & 2) ? 0x3726 : 0x5140);
+          if (row < get<0>(residue_mnk)) {
+            if (!(lane_idx & 3)) scales[row * 2] = uint8_t(bits >> 23);
+            *reinterpret_cast<uint32_t*>(gD_ptr + row * (N / kOutElemsPerByte) +
+                                         warp_n_idx * 16 + (lane_idx & 3) * 4) = output;
+          }
+        });
+      });
+      return;
+    }
     cute::for_each(make_int_sequence<WARP_ITER_M_NUM>{}, [&](auto warp_iter_m) {
       // Skip 16-row groups wholly beyond M.
       if (warp_iter_m * act_rows_per_warp_iter_m >= act_rows_left) return;
@@ -323,6 +376,85 @@ public:
     // removes one taken branch per unrolled step and lets the body be emitted only once.
     const int rows_left = get<0>(residue_mnk) - warp_idx;
     const int num_iter_m = rows_left <= 0 ? 0 : min(WARP_ITER_NUM_M, cute::ceil_div(rows_left, WARP_NUM));
+
+    if constexpr (PackedRows && !IsNBoundary) {
+      static_assert((BlockNAct == 128 || BlockNAct == 64) && TSM_PADDING % 4 == 0);
+      if constexpr (BlockNAct == 64) {
+        constexpr int lanes_per_row = BlockNAct / 8;
+        constexpr int rows_per_warp = 32 / lanes_per_row;
+        const int column = lane_idx % lanes_per_row;
+        __syncthreads();
+        #pragma unroll 1
+        for (int m = 0; m < num_iter_m; m += rows_per_warp) {
+          // An inactive row reads a live row to keep full-warp shuffles defined.
+          const int step = m + lane_idx / lanes_per_row;
+          const bool valid = step < num_iter_m;
+          const int row = warp_idx + (valid ? step : m) * WARP_NUM;
+          const auto* row_ptr = smem_act_tensor_ptr + row * quant_layout_stride_warp_m;
+          const auto* vectors = reinterpret_cast<const float4*>(row_ptr) + column * 2;
+          const float4 x = vectors[0], y = vectors[1];
+          auto peak_bits = [](const float4& q) {
+            const uint32_t a = __float_as_uint(fabsf(q.x));
+            const uint32_t b = __float_as_uint(fabsf(q.y));
+            const uint32_t c = __float_as_uint(fabsf(q.z));
+            const uint32_t d = __float_as_uint(fabsf(q.w));
+            const uint32_t ab = a > b ? a : b, cd = c > d ? c : d;
+            return ab > cd ? ab : cd;
+          };
+          const uint32_t ax = peak_bits(x), ay = peak_bits(y);
+          uint32_t bits = ax > ay ? ax : ay;
+          #pragma unroll
+          for (int delta = 2; delta; delta >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, bits, delta);
+            bits = bits > other ? bits : other;
+          }
+          const uint32_t scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(bits);
+          const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+          const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, scale, 4);
+          auto pack_fp4 = [&](const float4& q) {
+            const uint16_t lo = deep_gemm::epilogue::quant::fp4_pair(q.y * inv, q.x * inv);
+            const uint16_t hi = deep_gemm::epilogue::quant::fp4_pair(q.w * inv, q.z * inv);
+            return uint16_t(lo | (hi << 8));
+          };
+          const uint16_t a = pack_fp4(x), b = pack_fp4(y);
+          if (valid && column == 0)
+            gSFD_ptr[row] = (scale >> 23) | ((adjacent >> 23) << 8);
+          auto* dst = reinterpret_cast<uint32_t*>(gD_ptr + row * out_quant_layout_stride_warp_m);
+          if (valid) dst[column] = uint32_t(a) | (uint32_t(b) << 16);
+        }
+      } else {
+        // A warp owns one row. Eight adjacent lanes scale one MXFP4 group.
+        const int column = lane_idx;
+        __syncthreads();
+        #pragma unroll 1
+        for (int m = 0; m < num_iter_m; ++m) {
+          const int row = warp_idx + m * WARP_NUM;
+          const auto* row_ptr = smem_act_tensor_ptr + row * quant_layout_stride_warp_m;
+          const float4 x = reinterpret_cast<const float4*>(row_ptr)[column];
+          uint32_t a = __float_as_uint(fabsf(x.x));
+          uint32_t b = __float_as_uint(fabsf(x.y));
+          uint32_t c = __float_as_uint(fabsf(x.z));
+          uint32_t d = __float_as_uint(fabsf(x.w));
+          uint32_t ab = a > b ? a : b, cd = c > d ? c : d;
+          uint32_t bits = ab > cd ? ab : cd;
+          #pragma unroll
+          for (int delta = 4; delta; delta >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, bits, delta);
+            bits = bits > other ? bits : other;
+          }
+          const uint32_t scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(bits);
+          const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+          const uint32_t adjacent = __shfl_xor_sync(0xffffffffu, scale, 8);
+          const uint16_t lo = deep_gemm::epilogue::quant::fp4_pair(x.y * inv, x.x * inv);
+          const uint16_t hi = deep_gemm::epilogue::quant::fp4_pair(x.w * inv, x.z * inv);
+          if ((column & 15) == 0)
+            gSFD_ptr[row + (column >> 4) * SFM] = (scale >> 23) | ((adjacent >> 23) << 8);
+          auto* dst = reinterpret_cast<uint16_t*>(gD_ptr + row * out_quant_layout_stride_warp_m);
+          dst[column] = lo | (hi << 8);
+        }
+      }
+      return;
+    }
 
     // 4.1 store predicates are loop invariant along M, hoist them out of the quant loop
     const bool is_store_lane = (lane_idx % 2 == 0);

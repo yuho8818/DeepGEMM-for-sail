@@ -69,7 +69,11 @@ template <
   class SmemLayoutAtomSFB_,
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
-  bool WarpSpecialized_ = false>
+  bool WarpSpecialized_ = false,
+  bool RegisterActivation = false,
+  bool CompactScatter = false,
+  bool StartLast = false,
+  int FinishStage = 1>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -228,8 +232,10 @@ struct CollectiveMmaScaleFp4
     static_assert(cosize_v<SmemLayout> <= cosize_v<PanelLayout>);
   };
 
-  using ScaleA = ScaleTile<size<0>(TileShape{}), GmemTiledCopySFA_, decltype(padded_sfa)>;
-  using ScaleB = ScaleTile<size<1>(TileShape{}), GmemTiledCopySFB_, decltype(padded_sfb)>;
+  using ScaleA = ScaleTile<size<0>(TileShape{}), GmemTiledCopySFA_, decltype(padded_sfa),
+                          LoadWholeScaleTile || RegisterActivation || CompactScatter>;
+  using ScaleB = ScaleTile<size<1>(TileShape{}), GmemTiledCopySFB_, decltype(padded_sfb),
+                          (LoadWholeScaleTile && !RegisterActivation) || CompactScatter>;
   using GmemTiledCopySFA = typename ScaleA::GmemCopy;
   using GmemTiledCopySFB = typename ScaleB::GmemCopy;
   using SmemLayoutSFA = typename ScaleA::SmemLayout;
@@ -253,8 +259,11 @@ struct CollectiveMmaScaleFp4
     cute::array_aligned<ElementB, cute::cosize_v<SmemLayoutB>> smem_b;
     // Dispatch reuses the host-sized allocation before GEMM. Keep its capacity
     // and the SFB base offset independent of the scale copy layout.
-    cute::array_aligned<ElementSFA, cute::cosize_v<decltype(padded_sfa)>> smem_sfa;
-    cute::array_aligned<ElementSFB, cute::cosize_v<decltype(padded_sfb)>> smem_sfb;
+    // Keep the padded arena for the original launch contract.
+    using StorageSFA = std::conditional_t<RegisterActivation || CompactScatter, SmemLayoutSFA, decltype(padded_sfa)>;
+    using StorageSFB = std::conditional_t<CompactScatter, SmemLayoutSFB, decltype(padded_sfb)>;
+    cute::array_aligned<ElementSFA, cute::cosize_v<StorageSFA>> smem_sfa;
+    cute::array_aligned<ElementSFB, cute::cosize_v<StorageSFB>> smem_sfb;
   };
 
   // Host side kernel arguments
@@ -272,6 +281,7 @@ struct CollectiveMmaScaleFp4
 
   struct FusedDispatchArguments : ArgumentsBase {
     volatile uint32_t* copy_ready_flags = nullptr;
+    volatile uint32_t* copy_helper = nullptr;
     uint32_t generation = 0;
     uint32_t copy_k_tiles_per_flag = 0;
     volatile uint32_t* sfa_ready_flags = nullptr;
@@ -417,9 +427,9 @@ struct CollectiveMmaScaleFp4
   }
 
   // Compute one scheduled FP4 tile. The caller owns traversal and the epilogue.
-  template <class ProblemShape, class BlockCoord, class Fragment>
+  template <class ProblemShape, class BlockCoord, class Fragment, class Finish = decltype(nullptr)>
   static CUTLASS_DEVICE auto compute_tile(Params const& params, ProblemShape const& problem,
-      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem) {
+      BlockCoord const& coord, Fragment& accumulators, int thread_idx, char* smem, Finish finish = nullptr) {
     CollectiveMmaScaleFp4 mma(params, problem);
     auto inputs = mma.load_init(problem, coord, params);
     auto const& a = get<0>(inputs);
@@ -428,9 +438,9 @@ struct CollectiveMmaScaleFp4
         static_cast<uint32_t>(get<0>(problem)) - size<0>(a) * get<0>(coord),
         get<1>(problem) - size<0>(b) * get<1>(coord),
         get<2>(problem) - size<1>(a) * size<2>(a));
-    clear(accumulators);
+    if constexpr (std::is_same_v<Finish, decltype(nullptr)>) clear(accumulators);
     mma(accumulators, inputs, accumulators, cute::make_coord_iterator(shape<2>(a)),
-        size<2>(a), residue, thread_idx, smem);
+        size<2>(a), residue, thread_idx, smem, finish);
     return residue;
   }
 
@@ -440,7 +450,8 @@ struct CollectiveMmaScaleFp4
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK,
+    class Finish = decltype(nullptr)
   >
   CUTLASS_DEVICE void
   operator() (
@@ -450,7 +461,7 @@ struct CollectiveMmaScaleFp4
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf)
+      char *smem_buf, Finish finish = nullptr)
   {
     using namespace cute;
 
@@ -547,6 +558,10 @@ struct CollectiveMmaScaleFp4
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
+          // Each half has its own generation and stripe. Never consume a
+          // single publication as completion of the full 256-row tile.
+          if (params_.copy_helper)
+            deep_gemm::comm::wait_copy_stripe(params_.copy_helper, ks_generation, stripe_ready);
           ++ks_cur_stripe;
           ks_next_bnd += ks_ktpf;
         }
@@ -591,15 +606,28 @@ struct CollectiveMmaScaleFp4
       }
     };
 
+    // Rotate A, B and both scale arrays together. The hot loop
+    // still advances each stage by one.
+    constexpr int first = StartLast ? DispatchPolicy::Stages - 1 : 0;
     // Start async loads for all pipes but the last
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
       if (k_tile_count > 0){
         wait_stripe();
-        copy_to_tsm(k_pipe, *k_tile_iter, warp_idx);
+        int slot = first + k_pipe;
+        if (slot >= DispatchPolicy::Stages) slot -= DispatchPolicy::Stages;
+        copy_to_tsm(slot, *k_tile_iter, warp_idx);
         advance_k_tile();
       }
       cp_async_fence();
+      if constexpr (!std::is_same_v<Finish, decltype(nullptr)>) {
+        // Retire the previous tile after the requested async group is in flight.
+        static_assert(FinishStage >= 0 && FinishStage < DispatchPolicy::Stages);
+        if (k_pipe == FinishStage) {
+          finish();
+          clear(accum);
+        }
+      }
       --k_tile_count;
     }
 
@@ -636,7 +664,18 @@ struct CollectiveMmaScaleFp4
     auto smem_tiled_copy_B = make_tiled_copy_B(SmemCopyAtomB{}, tiled_mma);
     smem_tiled_copy_B.smem_base_ = storage.smem_b.data();
     auto smem_thr_copy_B   = smem_tiled_copy_B.get_thread_slice(aiu_warp_group_thread_idx);
-    Tensor tCsB            = smem_thr_copy_B.partition_S(make_mix_tensor_like(sB));                  // (CPY,CPY_N,CPY_K,PIPE)
+    auto tCsB = [&]() {
+      auto view = smem_thr_copy_B.partition_S(make_mix_tensor_like(sB));
+      if constexpr (RegisterActivation) {
+        // Assign contiguous N fragments to a warp for register-only quantization.
+        static_assert(warp_on_n == 4 && size<1>(TileShape{}) == 256);
+        auto step = safe_div(stride<1>(view), Int<4>{});
+        auto layout = make_layout(shape(view), replace<1>(stride(view), step));
+        return make_tensor(view.data() + step * (3 * warp_n_idx), layout);
+      } else {
+        return view;
+      }
+    }();
     Tensor tCrB_copy_view  = smem_thr_copy_B.retile_D(tCrB);                   // (CPY,CPY_N,CPY_K)
     CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // CPY_N
     CUTE_STATIC_ASSERT_V(size<2>(tCsB) == size<2>(tCrB_copy_view));            // CPY_K
@@ -673,9 +712,9 @@ struct CollectiveMmaScaleFp4
     //
 
     // Current pipe index in smem to read from
-    int smem_pipe_read  = 0;
+    int smem_pipe_read  = first;
     // Current pipe index in smem to write to
-    int smem_pipe_write = 0;
+    int smem_pipe_write = first;
 
     Tensor tCsA_p = tCsA(_,_,_,smem_pipe_read);
     Tensor tCsB_p = tCsB(_,_,_,smem_pipe_read);
@@ -687,7 +726,7 @@ struct CollectiveMmaScaleFp4
     int base_offset_sfa = 0;
     int base_offset_sfb = 0;
     cal_ldmat_offset(base_offset_sfa, SmemLayoutSFA{}, lane_idx, warp_m_idx, Int<warp_iter_num_sfa>{}, Int<warp_iter_stride_sfa>{});
-    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
+    cal_ldmat_offset(base_offset_sfb, SmemLayoutSFB{}, lane_idx, RegisterActivation ? warp_n_idx * 4 : warp_n_idx, Int<warp_iter_num_sfb>{}, Int<warp_iter_stride_sfb>{});
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // Wait until our first prefetched tile is loaded in
@@ -697,33 +736,61 @@ struct CollectiveMmaScaleFp4
       // Prefetch the first rmem from the first k-tile
       copy(smem_tiled_copy_A, tCsA_p(_,_,Int<0>{}), tCrA_copy_view(_,_,Int<0>{}));
       copy(smem_tiled_copy_B, tCsB_p(_,_,Int<0>{}), tCrB_copy_view(_,_,Int<0>{}));
-      sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, 0);
-      sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, 0);
+      sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, first);
+      sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, first);
     }
 
-    auto process_kblock_iterations = [&](auto k_block) {
-      if constexpr (k_block == K_BLOCK_MAX - 1)
-      {
-        // Slice the smem_pipe_read smem
-        tCsA_p = tCsA(_,_,_,smem_pipe_read);
-        tCsB_p = tCsB(_,_,_,smem_pipe_read);
-        copy(smem_tiled_copy_A, tCsA_p(_,_,_0{}), tCrA_copy_view(_,_,_0{}));
-        copy(smem_tiled_copy_B, tCsB_p(_,_,_0{}), tCrB_copy_view(_,_,_0{}));
-        sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, Int<0>{}, smem_pipe_read);
-        sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, Int<0>{}, smem_pipe_read);
-      } else {
-        auto k_block_next = k_block + Int<1>{};  // static
-        copy(smem_tiled_copy_A, tCsA_p(_,_,k_block_next), tCrA_copy_view(_,_,k_block_next));
-        copy(smem_tiled_copy_B, tCsB_p(_,_,k_block_next), tCrB_copy_view(_,_,k_block_next));
-        sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, k_block_next, smem_pipe_read);
-        sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, k_block_next, smem_pipe_read);
+    // Wrapping the K loop in a lambda changes HGCC register allocation
+    // even for full tiles. Keep the wrapper local to the trimmed G1 JIT.
+#if DG_MEGAMOE_TRIM_M
+    auto run_product = [&](auto active_rows) {
+#else
+    constexpr auto active_rows = Int<decltype(size<1>(tCrA))::value>{};
+#endif
+    auto process_kblock_iterations = [&](auto k_block, auto last_tile) {
+      constexpr bool wrap = k_block == K_BLOCK_MAX - 1;
+      constexpr bool prefetch = !wrap || !decltype(last_tile)::value;
+      constexpr auto next = Int<wrap ? 0 : decltype(k_block)::value + 1>{};
+      if constexpr (prefetch) {
+        if constexpr (wrap) {
+          tCsA_p = tCsA(_,_,_,smem_pipe_read);
+          tCsB_p = tCsB(_,_,_,smem_pipe_read);
+        }
+        copy(smem_tiled_copy_A, tCsA_p(_,_,next), tCrA_copy_view(_,_,next));
+        if constexpr (!RegisterActivation)
+          copy(smem_tiled_copy_B, tCsB_p(_,_,next), tCrB_copy_view(_,_,next));
+        sf_s2r(sSFA, tCrSFA, base_offset_sfa, lane_idx, next, smem_pipe_read);
+        sf_s2r(sSFB, tCrSFB, base_offset_sfb, lane_idx, next, smem_pipe_read);
       }
-      // Transform before compute
       cute::transform(tCrA(_,_,k_block), TransformA{});
       cute::transform(tCrB(_,_,k_block), TransformB{});
-      cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
-      if constexpr (k_block == K_BLOCK_MAX - 2) {
-        // Commit the smem for smem_pipe_read
+      if constexpr (RegisterActivation) {
+        // Issue the next B fragment after the first of four N steps.
+        // Keep the same serpentine MMA order and packed scale indices.
+        constexpr int rows = decltype(active_rows)::value;
+        static_assert(decltype(size<1>(tCrB))::value == 4 && rows <= 4);
+        for_each(make_int_sequence<4>{}, [&](auto n) {
+          if constexpr (prefetch && n == 1)
+            copy(smem_tiled_copy_B, tCsB_p(_,_,next), tCrB_copy_view(_,_,next));
+          for_each(make_int_sequence<rows>{}, [&](auto m) {
+            constexpr int row = (n & 1) ? rows - 1 - m : int(m);
+            auto dst = accum(_, Int<row>{}, n);
+            auto src = src_accum(_, Int<row>{}, n);
+            auto a = tCrA(_, Int<row>{}, k_block);
+            auto b = tCrB(_, n, k_block);
+            Tensor metadata = make_tensor<uint32_t>(Int<4>{});
+            metadata[0] = tCrSFA(_,_,k_block)[0];
+            metadata[1] = tCrSFB(_,_,k_block)[0];
+            metadata[2] = row;
+            metadata[3] = n;
+            mma_unpack(tiled_mma, dst, a, b, src, metadata);
+          });
+        });
+      } else {
+        cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
+      }
+      // The peeled final tile has no successor. Drain outstanding copies below.
+      if constexpr (k_block == K_BLOCK_MAX - 2 && !decltype(last_tile)::value) {
         cp_async_wait<DispatchPolicy::Stages-2>();
         sync_compute_group();
 
@@ -744,21 +811,40 @@ struct CollectiveMmaScaleFp4
     if constexpr (kDynamicTileId != deep_gemm::FP4DynamicTileId::LargeEM) {
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block)
       {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, _0{});
       });
       --k_tile_count;
     }
     CUTLASS_PRAGMA_NO_UNROLL
-    for ( ; k_tile_count > -(DispatchPolicy::Stages); --k_tile_count)
+    for ( ; k_tile_count > -DispatchPolicy::Stages + int(RegisterActivation); --k_tile_count)
     {
       // Pipeline the outer products with a static for loop.
       // Note, the for_each() function is required here to ensure `k_block` is of type Int<x>.
       for_each(make_int_sequence<K_BLOCK_MAX>{}, [&] (auto k_block)
       {
-        process_kblock_iterations(k_block);
+        process_kblock_iterations(k_block, _0{});
       });
     }
 
+    if constexpr (RegisterActivation) {
+      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
+        process_kblock_iterations(k_block, _1{});
+      });
+    }
+#if DG_MEGAMOE_TRIM_M
+    };
+    static_assert(RegisterActivation && decltype(size<1>(tCrA))::value == 3);
+    // M fragments are interleaved across warps. Every warp takes the
+    // same path, including all waits and shared-memory barriers.
+    constexpr int band = 16 * warp_on_m;
+    const auto valid_m = get<0>(residue_mnk);
+    if (valid_m <= band)
+      run_product(_1{});
+    else if (valid_m <= 2 * band)
+      run_product(_2{});
+    else
+      run_product(_3{});
+#endif
     // TODO: original cutlass3 miss this sync
     cp_async_wait<0>();
     sync_compute_group();
