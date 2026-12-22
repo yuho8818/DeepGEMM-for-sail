@@ -56,6 +56,8 @@ public:
         bool has_linear_beta = true;
         bool fast_math = true;
         Stage1RoutePolicy routes = Stage1RoutePolicy::PerToken;
+        bool l2_overlap_prologue = false;
+        int l2_pipeline_slots = 0;
     };
 
     struct Args {
@@ -137,13 +139,15 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
+        const auto l2_extra_targs = kIsLinear1 ? std::string{} :
+            fmt::format(", {}, {}", info.l2_overlap_prologue, info.l2_pipeline_slots);
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #define DG_MEGAMOE_L1_PREFETCH_ONE {}
 #include <deep_gemm/impls/ppu0015_fp4_fp4_mega_moe.cuh>
-using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}>;
+using Builder = deep_gemm::MegaMoEMxfp4Kernel<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, deep_gemm::GatedActivation::{}, {}, {}, {}, static_cast<deep_gemm::Stage1RoutePolicy>({}), {}, {}{}>;
 using Kernel = Builder::Kernel;
 static_assert(Kernel::SharedStorageSize == {}, "MegaMoE shared storage size differs from host");
 static_assert(sizeof(Kernel::MainloopArguments) == {}, "MegaMoE mainloop size differs from host");
@@ -161,7 +165,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SiTU ? "SiTU" :
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
-            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget,
+            a.replica_weights.weights != nullptr, static_cast<int>(info.routes), use_adaptive_rows(a), copy_load_budget, l2_extra_targs,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
             a.kernel_name, kernel_args);
     }
@@ -309,18 +313,44 @@ static auto make_linear2_args(
     const torch::Tensor& l2_weights, const torch::Tensor& l2_weights_sf,
     const MegaMoEReplicaWeights& replicas, int num_experts_per_rank,
     int32_t* masked_m, const layout::TokenSrcMetadata* src_info, const layout::SymBuffer<Ranks>& scatter_buffer,
-    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, const MegaMoEL2Config& config) {
+    layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config,
+    int expected_m = 0) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
+    const bool use_l2_pipeline = n == 5120 && k == 1152;
+    const bool small_wp = use_l2_pipeline &&
+        config.block_m == 64 && config.block_n == 256 && config.block_k == 64 &&
+        config.warp_m == 32 && config.warp_n == 64 && config.num_stages == 4;
+    const bool big_wp = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = config.warp_pipeline || small_wp || big_wp;
+    int l2_pipeline_slots = 0;
+    if (config.warp_pipeline) {
+        // The explicit overlap schedule includes its ring in the host allocation.
+        l2_pipeline_slots = config.block_m == 64 ? 2 : 4;
+    } else if (small_wp) {
+        l2_pipeline_slots = 2;
+        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            config.num_stages, config.block_m, config.block_n, config.warp_m,
+            config.warp_n, config.block_k, n, false, false)) + l2_pipeline_slots * 32 * 256 * 2;
+    } else if (big_wp) {
+        config.block_m = 128;
+        l2_pipeline_slots = (use_l2_pipeline && expected_m > 0 && expected_m <= 300) ? 4 : 3;
+        config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            config.num_stages, config.block_m, config.block_n, config.warp_m,
+            config.warp_n, config.block_k, n, false, false)) + l2_pipeline_slots * 32 * 256 * 2;
+    }
+    const bool l2_overlap_prologue = use_l2_pipeline && warp_pipeline && (ceil_div(k, config.block_k) > config.num_stages);
     return typename Runtime::Args{
         .kernel_name = "ppu0015_fp4_fp4_mega_moe_l2",
         .launch_info = {.n = n, .k = k, .block_m = config.block_m, .block_n = config.block_n, .block_k = config.block_k,
                         .warp_m = config.warp_m, .warp_n = config.warp_n, .num_groups = num_experts_per_rank, .num_stages = config.num_stages,
                         .num_sms = config.num_sms,
                         .wide_offsets = static_cast<int64_t>(num_topk) * num_max_tokens_per_rank * n > UINT32_MAX,
-                        .warp_pipeline = config.warp_pipeline},
-        .launch_args = {dim3(1), dim3(config.warp_pipeline ? scatter_pipeline::kCtaThreads :
-            config.num_warps() * 32), config.smem_size},
+                        .warp_pipeline = warp_pipeline,
+                        .l2_overlap_prologue = l2_overlap_prologue,
+                        .l2_pipeline_slots = l2_pipeline_slots},
+        .launch_args = {dim3(1), dim3(warp_pipeline ? scatter_pipeline::kCtaThreads :
+            (config.block_m / config.warp_m) * (config.block_n / config.warp_n) * 32), config.smem_size},
         .mainloop = make_mainloop_arguments(m, n, k, m, l2_acts, l2_acts_sf, l2_weights, l2_weights_sf),
         .epilogue = {.src_info = src_info, .masked_m = masked_m,
                      .token_capacity = static_cast<uint32_t>(num_max_tokens_per_rank)},
@@ -378,7 +408,8 @@ static void ppu0015_fp4_fp4_mega_moe(
         scatter_buffer.base += mega_buffer.scatter_storage.offset;
         auto l2_args = make_linear2_args<Ranks>(
             l2_acts, l2_acts_sf, compact_m, l2_weights, l2_weights_sf, l2_replicas, num_experts_per_rank,
-            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config);
+            masked_m, scheduler.src_info, scatter_buffer, signals, num_max_tokens_per_rank, num_topk, l2_config,
+            expected_m);
         l2_args.reduce_ids = mega_buffer.topk_idx.data<int64_t>(base);
         l2_args.reduce_weights = mega_buffer.topk_weights.data<float>(base);
         l2_args.reduce_output = y.data_ptr();

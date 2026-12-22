@@ -34,16 +34,19 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
           Stage1RoutePolicy Routes = Stage1RoutePolicy::PerToken, bool AdaptiveRows = false,
-          int CopyLoadBudget = 16>
+          int CopyLoadBudget = 16,
+          bool L2OverlapPrologue = false,
+          int L2PipelineSlots = 0>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
-    static constexpr bool kOverlapL2 = WarpPipeline && N == 5120 && K == 1152;
     static_assert(!WarpPipeline || (!kIsLinear1 && BN == 256 && WN == 64 && N % BN == 0 &&
-                  ((kOverlapL2 && BM == 64 && BK == 64 && WM == 32 && Stages == 4) ||
+                  ((BM == 64 && BK == 64 && WM == 32 && (Stages == 3 || Stages == 4)) ||
                    (BM == 128 && BK == 128 && WM == 64 && Stages == 3))),
                   "unsupported scatter warp pipeline geometry");
+    static_assert(!L2OverlapPrologue || (!kIsLinear1 && WarpPipeline && math::ceil_div(K, BK) > Stages),
+                  "unsupported L2 overlap-prologue geometry");
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;
     using Arch = cutlass::arch::PPU0015;
@@ -109,9 +112,11 @@ struct MegaMoEMxfp4Kernel {
 
     template <int Rows>
     using ScaleOperand = std::conditional_t<kUseLinearScales, LinearScale<Rows>, PanelScale<Rows>>;
-    using Mainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
-    using OverlapMainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4OverlapPrologue<Mainloop>;
-    static_assert(!kOverlapL2 || math::ceil_div(K, BK) > Stages);
+    using BaseMainloop = MainloopFor<ScaleOperand<BM>, ScaleOperand<BN>>;
+    using Mainloop = std::conditional_t<
+        L2OverlapPrologue,
+        cutlass::gemm::collective::CollectiveMmaScaleFp4OverlapPrologue<BaseMainloop>,
+        BaseMainloop>;
 
     static constexpr bool kPrefetchL1 = DG_MEGAMOE_L1_PREFETCH_ONE;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
@@ -140,13 +145,14 @@ struct MegaMoEMxfp4Kernel {
     // The 32-byte swizzle preserves each lane's contiguous eight BF16 elements.
     using ScatterLayout = std::conditional_t<(kPrefetchStages > 0) && BM == 256,
         decltype(composition(Swizzle<3, 4, 4>{}, ScatterTile{})), ScatterTile>;
+    static constexpr int kWarpPipelineSlots = L2PipelineSlots > 0 ? L2PipelineSlots :
+        ((BM == 64 && WM == 32) ? 2 : 3);
     using ScatterEpilogue = epilogue::MegaMoEScatterEpilogue<
         StrideCD, StrideCD, ScatterLayout,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline, 0, epilogue::kTokenPanelMask<N>,
-        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter,
-        kOverlapL2 ? (BM == 64 ? 2 : 4) : 3>;
+        kPrefetchStages ? kSlabB - kSlabA : 0, kEarlyRoute, TopK, kDirectScatter, kWarpPipelineSlots>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
     using Scheduler = sched::PPU0015_MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
@@ -158,6 +164,26 @@ struct MegaMoEMxfp4Kernel {
         using MainloopArguments = typename Mainloop::ArgumentsBase;
         using EpilogueParams = typename Epilogue::Params;
         using SchedulerParams = typename Scheduler::Params;
+        static constexpr bool kWideWriter = BN == 256;
+        static constexpr bool kSliceGeometry = !kIsLinear1 && !HasReplicas && !WideScatterOffset &&
+            N == 5120 && K == 1152 && BM == 128 && BN == 256 && BK == 128 && WM == 64 && WN == 64 &&
+            Stages == 3 && WarpPipeline && ScatterEpilogue::kPipelineSlots == 3;
+
+        // Only narrow the per-expert ticket range. B, SFB and output strides
+        // remain those of the unsliced problem. Both warp roles use this order.
+        struct SliceScheduler : Scheduler {
+            static constexpr uint32_t kNumNBlocks = 4;
+            uint32_t first_n;
+            CUTLASS_DEVICE SliceScheduler(const SchedulerParams& params, int part)
+                : Scheduler(params), first_n(part * kNumNBlocks) {}
+            CUTLASS_DEVICE bool fetch_next_work(uint32_t& m, uint32_t& n) {
+                const auto work = this->current_iter++ * gridDim.x + blockIdx.x;
+                if (!sched::fetch_scatter_work<2>(*this, work, m, n)) return false;
+                n += first_n;
+                return true;
+            }
+        };
+
         static constexpr uint32_t MaxThreadsPerBlock =
             WarpPipeline ? scatter_pipeline::kCtaThreads : CUTE_STATIC_V(size(Mma{}));
         static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
@@ -176,10 +202,13 @@ struct MegaMoEMxfp4Kernel {
         static constexpr int SharedStorageSize = cute::max(static_cast<int>(sizeof(SharedStorage)),
             kIsLinear1 ? expert_metadata_smem_bytes(Groups, Ranks) : 0);
 
+        template <bool Sliced = false>
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
-                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
+                                      const layout::SymBuffer<Ranks>* scatter_buffer = nullptr,
+                                      int part = 0) {
+            constexpr int kWriterThreads = Sliced ? scatter_pipeline::kSliceWriters : scatter_pipeline::kCtaThreads;
             if constexpr (kIsLinear1) {
                 static_assert(expert_metadata_smem_bytes(Groups, Ranks) <= SharedStorageSize,
                               "dispatch preprocess must fit the GEMM shared allocation");
@@ -220,11 +249,14 @@ struct MegaMoEMxfp4Kernel {
             auto* epilogue_smem = reinterpret_cast<char*>(&shared.epilogue);
             const int n = kIsLinear1 ? get<1>(mainloop.problem_shape) : N;
             const int k = kIsLinear1 ? get<2>(mainloop.problem_shape) : K;
-            Scheduler scheduler{scheduler_params};
+            auto scheduler = [&]() __attribute__((always_inline)) {
+                if constexpr (Sliced) return SliceScheduler(scheduler_params, part);
+                else return Scheduler(scheduler_params);
+            }();
             const int tid = threadIdx.x;
             uint32_t sequence = 0, m_block, n_block;
 
-            typename std::conditional_t<kOverlapL2, OverlapMainloop, Mainloop>::PipelineState pipeline{};
+            typename Mainloop::PipelineState pipeline{};
             bool more = true;
             // Both tickets must survive the next prologue, outside operand storage.
             __shared__ uint32_t tickets[2];
@@ -294,16 +326,77 @@ struct MegaMoEMxfp4Kernel {
                     static_assert(CUTE_STATIC_V(size(Mma{})) == scatter_pipeline::kComputeThreads);
                     CUTLASS_PRAGMA_UNROLL
                     for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
-                        __ppu_barrier_arrive(Epilogue::kFreeBarrier + slot, scatter_pipeline::kCtaThreads, 0);
+                        __ppu_barrier_arrive(Epilogue::kFreeBarrier + slot, kWriterThreads, 0);
 
                     Epilogue consumer{epilogue_params, shared.epilogue};
                     while (scheduler.fetch_next_work(m_block, n_block)) {
                         auto shape = ProblemShape{scheduler.curr_problem_m(), n, k, 1};
-                        consumer.consume(shape, TileShape{}, make_coord(m_block, n_block, _, 0),
+                        consumer.template consume<Sliced>(shape, TileShape{}, make_coord(m_block, n_block, _, 0),
                             tid - scatter_pipeline::kComputeThreads, epilogue_smem,
                             static_cast<uint32_t>(scheduler.curr_offset_m()), *scatter_buffer, sequence);
                     }
                 }
+            } else if constexpr (L2OverlapPrologue) {
+                auto make_l2_tile = [&](uint32_t tile_m, uint32_t tile_m_block) __attribute__((always_inline)) {
+                    typename Mainloop::Params t{};
+                    t.problem_shape = {tile_m, n, k};
+                    t.dA = mainloop.dA;
+                    t.dB = mainloop.dB;
+                    t.dSFA = mainloop.dSFA;
+                    t.dSFB = mainloop.dSFB;
+                    t.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                    t.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                    if constexpr (HasReplicas) {
+                        int expert = scheduler.problem_index();
+                        const bool is_replica = expert >= replicas.num_master_experts;
+                        if (is_replica) expert -= replicas.num_master_experts;
+                        const auto* weights = is_replica
+                            ? reinterpret_cast<const typename BaseMainloop::ElementB*>(replicas.weights) : mainloop.ptr_B;
+                        const auto* scales = is_replica ? replicas.scales : mainloop.ptr_scale_B;
+                        t.ptr_B = weights + static_cast<int64_t>(expert) * N * K;
+                        t.ptr_scale_B = scales + static_cast<int64_t>(expert) * N * math::ceil_div(K, 32);
+                    } else {
+                        t.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(tile_m_block);
+                        t.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(tile_m_block);
+                    }
+                    return t;
+                };
+
+                typename Mainloop::PipelineState pipeline{};
+                bool has_work = scheduler.fetch_next_work(m_block, n_block);
+                #pragma clang loop licm(disable)
+                while (has_work) {
+                    const uint32_t cur_m_block = m_block;
+                    const uint32_t cur_n_block = n_block;
+                    const uint32_t m = scheduler.curr_problem_m();
+                    const auto shape = ProblemShape{m, n, k, 1};
+                    const auto coord = make_coord(cur_m_block, cur_n_block, _, 0);
+                    typename Mainloop::Params tile = make_l2_tile(m, cur_m_block);
+
+                    Mma tiled_mma;
+                    Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
+                    auto residue = [&]() __attribute__((always_inline)) {
+                        has_work = scheduler.fetch_next_work(m_block, n_block);
+                        auto next_tile = [&]() __attribute__((always_inline)) {
+                            if (!has_work) {
+                                return make_tuple(tile, shape, coord);
+                            }
+                            const uint32_t next_m = scheduler.curr_problem_m();
+                            return make_tuple(make_l2_tile(next_m, m_block),
+                                              ProblemShape{next_m, n, k, 1},
+                                              make_coord(m_block, n_block, _, 0));
+                        };
+                        return Mainloop::compute_tile(tile, shape, coord, accum, tid, smem_buf,
+                                                      &pipeline, next_tile, has_work);
+                    }();
+                    (void)residue;
+                    Epilogue epilogue{epilogue_params, shared.epilogue};
+                    epilogue.template produce<Sliced>(TileShape{}, cur_m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                }
+
+                CUTLASS_PRAGMA_UNROLL
+                for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
+                    __ppu_barrier_sync(Epilogue::kFreeBarrier + slot, kWriterThreads);
             } else {
                 auto make_tile = [&](uint32_t m) {
                     typename Mainloop::Params tile{};
@@ -351,13 +444,10 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (kPrefetchL1) {
                     if (more) prefetch_l1(-1);
                     pipeline.preloaded_stages = 1;
-                } else if constexpr (kOverlapL2) {
-                    // Only the producer looks ahead; the consumer walks the same queue independently.
-                    more = scheduler.fetch_next_work(m_block, n_block);
                 }
                 #pragma clang loop licm(disable)
                 while (true) {
-                    if constexpr (kPrefetchL1 || kPrefetchStages > 0 || kOverlapL2) {
+                    if constexpr (kPrefetchL1 || kPrefetchStages > 0) {
                         if (!more) break;
                     } else if constexpr (kIsLinear1) {
                         if (!scheduler.fetch_next_work(m_block, n_block, reinterpret_cast<uint32_t*>(smem_buf)))
@@ -379,57 +469,43 @@ struct MegaMoEMxfp4Kernel {
                     }
                     Mma tiled_mma;
                     Tensor accum = partition_fragment_C(tiled_mma, take<0,2>(TileShape{}));
-                    if constexpr (kOverlapL2) {
-                        more = scheduler.fetch_next_work(m_block, n_block);
-                        auto next_tile = [&]() __attribute__((always_inline)) {
-                            if (!more) return make_tuple(tile, shape, coord);
-                            const uint32_t rows = scheduler.curr_problem_m();
-                            return make_tuple(make_tile(rows), ProblemShape{rows, n, k, 1},
-                                              make_coord(m_block, n_block, _, 0));
-                        };
-                        OverlapMainloop::compute_tile(
-                            tile, shape, coord, accum, tid, smem_buf, &pipeline, next_tile, more);
-                        Epilogue epilogue{epilogue_params, shared.epilogue};
-                        epilogue.produce(TileShape{}, get<0>(coord), accum, tiled_mma, tid, epilogue_smem, m, sequence);
+                    auto residue = Mainloop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
+                        tile, shape, coord, accum, tid, smem_buf, pipeline);
+                    auto output = epilogue_params;
+                    if constexpr (kIsLinear1) {
+                        output.ptr_D += scheduler.curr_offset_c();
+                        output.ptr_SFD += scheduler.curr_offset_c_scales();
+                        if constexpr (kPrefetchL1) {
+                            // The current coordinates and output offsets are already captured.
+                            const int previous_expert = scheduler.problem_index();
+                            more = next_l1();
+                            if (more) prefetch_l1(previous_expert);
+                        }
+                    }
+                    Epilogue epilogue{output, shared.epilogue};
+                    if constexpr (kIsLinear1) {
+                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
+                    } else if constexpr (WarpPipeline) {
+                        epilogue.template produce<Sliced>(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
-                        auto residue = Mainloop::template compute_tile<0, kPrefetchL1 ? KTilesPerFlag : 0>(
-                            tile, shape, coord, accum, tid, smem_buf, pipeline);
-                        auto output = epilogue_params;
-                        if constexpr (kIsLinear1) {
-                            output.ptr_D += scheduler.curr_offset_c();
-                            output.ptr_SFD += scheduler.curr_offset_c_scales();
-                            if constexpr (kPrefetchL1) {
-                                // The current coordinates and output offsets are already captured.
-                                const int previous_expert = scheduler.problem_index();
-                                more = next_l1();
-                                if (more) prefetch_l1(previous_expert);
+                        const uint32_t expert = scheduler.problem_index();
+                        const uint32_t offset = scheduler.curr_offset_m();
+                        if constexpr (kPrefetchStages > 0) {
+                            more = scheduler.fetch_next_work(m_block, n_block);
+                            if (more) {
+                                const uint32_t rows = scheduler.curr_problem_m();
+                                tile.problem_shape = {rows, n, k};
+                                tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
+                                tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
+                                tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
+                                tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
+                                Mainloop::template compute_tile<kPrefetchStages>(tile, ProblemShape{rows, n, k, 1},
+                                    make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
+                                pipeline.preloaded_stages = kPrefetchStages;
                             }
                         }
-                        Epilogue epilogue{output, shared.epilogue};
-                        if constexpr (kIsLinear1) {
-                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
-                        } else if constexpr (WarpPipeline) {
-                            epilogue.produce(TileShape{}, get<0>(coord), accum, tiled_mma, tid, epilogue_smem, m, sequence);
-                        } else {
-                            const uint32_t expert = scheduler.problem_index();
-                            const uint32_t offset = scheduler.curr_offset_m();
-                            if constexpr (kPrefetchStages > 0) {
-                                more = scheduler.fetch_next_work(m_block, n_block);
-                                if (more) {
-                                    const uint32_t rows = scheduler.curr_problem_m();
-                                    tile.problem_shape = {rows, n, k};
-                                    tile.ptr_A = mainloop.ptr_A + scheduler.curr_offset_a();
-                                    tile.ptr_scale_A = mainloop.ptr_scale_A + scheduler.curr_offset_mxfp4_scalea();
-                                    tile.ptr_B = mainloop.ptr_B + scheduler.curr_offset_b(m_block);
-                                    tile.ptr_scale_B = mainloop.ptr_scale_B + scheduler.curr_offset_mxfp4_scaleb(m_block);
-                                    Mainloop::template compute_tile<kPrefetchStages>(tile, ProblemShape{rows, n, k, 1},
-                                        make_coord(m_block, n_block, _, 0), accum, tid, smem_buf);
-                                    pipeline.preloaded_stages = kPrefetchStages;
-                                }
-                            }
-                            epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
-                                expert, offset, *scatter_buffer, route);
-                        }
+                        epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
+                            expert, offset, *scatter_buffer, route);
                     }
                 }
 
@@ -437,12 +513,12 @@ struct MegaMoEMxfp4Kernel {
                 if constexpr (WarpPipeline) {
                     CUTLASS_PRAGMA_UNROLL
                     for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
-                        __ppu_barrier_sync(Epilogue::kFreeBarrier + slot, scatter_pipeline::kCtaThreads);
+                        __ppu_barrier_sync(Epilogue::kFreeBarrier + slot, kWriterThreads);
                 }
             }
 
-            if constexpr (WarpPipeline) __syncthreads();
-            if constexpr (!kIsLinear1) {
+            if constexpr (WarpPipeline && !Sliced) __syncthreads();
+            if constexpr (!kIsLinear1 && !Sliced) {
                 comm::scatter_release<Ranks>(*signals, *scatter_buffer,
                     gridDim.x, blockIdx.x, threadIdx.x, generation, BN == 256);
             }
@@ -493,22 +569,144 @@ void ppu0015_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, ty
     extern __shared__ char smem[];
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
-    if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
-        if constexpr (Kernel::kWaitByRank) {
-            moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
-                                kColumnSplits, kReduceGroupThreads, epilogue::kTokenPanelMask<Hidden>, true>(
-                scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
-                static_cast<__ppu_bfloat16*>(reduce.output), epilogue.token_capacity, Groups, reduce.tokens,
-                0, signals->scatter_arrivals, generation);
+    // The JIT passes the actual TopK to this entry point. Individual ranks
+    // may choose different tile shapes and must agree on the signal banks.
+    constexpr int kSlices = 5;
+    constexpr bool kSliceGroup = !DG_MEGAMOE_SPLIT_SYNC && Ranks == 8 && Hidden == 5120 &&
+                                 Groups == 52 && TopK == 6;
+    auto run_unsliced = [&]() __attribute__((always_inline)) {
+        op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
+        if constexpr (kSliceGroup) {
+            // Our complete output was released by scatter_release. Other ranks
+            // can be sliced even when this rank has a small or empty batch.
+            if (blockIdx.x == 0) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int bank = 1; bank < kSlices; ++bank)
+                    comm::rank_arrive<Ranks>(scatter_buffer, signals->scatter_arrivals + bank * Ranks,
+                                             (generation << 1) | uint32_t(Kernel::kWideWriter));
+            }
         }
-        // Drain even unused ranks before the next forward reuses the workspace.
-        comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
-                                        reinterpret_cast<uint32_t*>(smem));
-        if constexpr (!Kernel::kWaitByRank) {
-            mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-                scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+        if constexpr (Ranks == 8 && !kSliceGroup) {
+            // A different workspace view can leave slice banks untouched for
+            // an entire generation cycle. Retire those tags before wrap. No
+            // rank reads or publishes slice banks on this group-wide path.
+            if (generation == kFusedRoundGenerationLimit && blockIdx.x == 0 &&
+                threadIdx.x < (kSlices - 1) * Ranks)
+                __stbl(signals->scatter_arrivals + Ranks + threadIdx.x, 0u);
         }
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            // The slice protocol shares bank zero with unsliced peers. Use the
+            // upstream per-rank direct reduction only outside that protocol.
+            constexpr bool kDirectRead = Kernel::kWaitByRank && !kSliceGroup;
+            if constexpr (kDirectRead) {
+                moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
+                                    kColumnSplits, kReduceGroupThreads, epilogue::kTokenPanelMask<Hidden>, true>(
+                    scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(), reduce.ids, reduce.weights,
+                    static_cast<__ppu_bfloat16*>(reduce.output), epilogue.token_capacity, Groups, reduce.tokens,
+                    0, signals->scatter_arrivals, generation);
+            }
+            comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
+                                            reinterpret_cast<uint32_t*>(smem));
+            if constexpr (!kDirectRead) {
+                mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
+                    scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+            }
+        }
+    };
+
+    if constexpr (kSliceGroup && Kernel::kSliceGeometry) {
+        // Full 64K prefill can also amortize the five scatter/reduce barriers.
+        // Each warp reads the same immutable histogram for all 52 local experts.
+        // Use the normal full-bank publication path even if peers choose slicing.
+        auto should_slice = [&]() __attribute__((always_inline)) {
+            if (reduce.tokens < 32768) return false;
+            if (reduce.tokens == 65536) return true;
+            const int lane = threadIdx.x % 32;
+            const uint32_t a = __ldg(scheduler.grouped_layout + lane);
+            const uint32_t b = __ldg(scheduler.grouped_layout + (Groups - 32) + lane);
+            const uint32_t lo = __reduce_min_sync(0xffffffffu, a < b ? a : b);
+            const uint32_t hi = __reduce_max_sync(0xffffffffu, a > b ? a : b);
+            return hi - lo > lo / 2;
+        };
+        if (!should_slice()) {
+            run_unsliced();
+            return;
+        }
+        constexpr int kWriters = scatter_pipeline::kSliceWriters;
+        constexpr int kReaders = scatter_pipeline::kSliceReaders;
+        constexpr int kThreads = 64;
+        static_assert(Kernel::MaxThreadsPerBlock == 512 && kWriters == 384 && kReaders == 128);
+        static_assert(kSlices * Ranks <= layout::kNumMaxRanks);
+        static_assert(Hidden == kSlices * 4 * 256);
+
+        // The four reader warps wait in registers. The current GEMM owns
+        // shared memory until the final slice, when the full CTA can join.
+        auto reduce_slice = [&](int part, int bank) __attribute__((always_inline)) {
+            uint64_t mask;
+            const bool last = bank == 0;
+            if (!last) {
+                if (threadIdx.x < kWriters) return;
+                const uint32_t lane = threadIdx.x % 32;
+                const auto* flags = signals->scatter_arrivals + bank * Ranks;
+                uint32_t observed = 0;
+                if (lane < Ranks && generation != 0) {
+                    do {
+                        observed = tix::ld_ready_flag_uncached(flags + lane);
+                    } while ((observed >> 1) != generation);
+                }
+                const uint32_t low = __ballot_sync(0xffffffffu, lane >= Ranks || (observed & 1u));
+                mask = (uint64_t(0xffffffffu) << 32) | low;
+                // 3 is the mainloop barrier, 4..6 are Ready and 7..9 are Free.
+                __ppu_barrier_sync(10, kReaders);
+                asm volatile("" ::: "memory");
+            } else {
+                comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
+                                                reinterpret_cast<uint32_t*>(smem));
+                mask = *reinterpret_cast<const uint64_t*>(smem);
+                __syncthreads();
+            }
+
+            const int group = __ppu_read_firstlane((int(threadIdx.x) - (last ? 0 : kWriters)) / kThreads);
+            const int groups = (last ? Kernel::MaxThreadsPerBlock : kReaders) / kThreads;
+            const int start = int(blockIdx.x) * groups + group;
+            const int step = int(gridDim.x) * groups;
+            auto read = [&](auto paired) __attribute__((always_inline)) {
+                for (int token = start; token < reduce.tokens; token += step) {
+                    using Reduce = MegaMoEReduce<kOutputAligned, TopK, Hidden, kThreads, kSlices,
+                                                 epilogue::kTokenPanelMask<Hidden>>;
+                    Reduce::template reduce_impl<decltype(paired)::value>(
+                        scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
+                        reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
+                        epilogue.token_capacity, Groups, Ranks * Groups, token, part, mask, threadIdx.x % kThreads);
+                }
+            };
+            if (mask == UINT64_MAX) {
+                read(std::false_type{});
+            } else {
+                mask &= (uint64_t(1) << Ranks) - 1;
+                read(std::true_type{});
+            }
+        };
+
+        #pragma unroll 1
+        for (int part = 0; part < kSlices; ++part) {
+            if (part) reduce_slice(part - 1, part);
+            if (threadIdx.x < kWriters)
+                op.template operator()<true>(mainloop, epilogue, scheduler, signals, smem, replicas,
+                                             generation, &scatter_buffer, part);
+            __syncthreads();
+            // Publish bank zero last so unsliced peers can keep their original wait.
+            __syncwarp();
+            if (threadIdx.x % 32 == 0) __ppu_threadfence_system_uncache();
+            comm::grid_sync(*signals, gridDim.x, blockIdx.x, threadIdx.x);
+            const int bank = part + 1 == kSlices ? 0 : part + 1;
+            if (blockIdx.x == 0)
+                comm::rank_arrive<Ranks>(scatter_buffer, signals->scatter_arrivals + bank * Ranks,
+                                         (generation << 1) | 1u);
+        }
+        reduce_slice(kSlices - 1, 0);
+    } else {
+        run_unsliced();
     }
 }
 
