@@ -424,7 +424,7 @@ static bool use_fp4_register_pipeline(int ranks, int groups, int masters, int to
     // Use logical experts for the workload threshold. Tile sizing uses the
     // physical expert count, including separate replica slots.
     if (is_flash_prefill_ep(ranks))
-        return masters * ranks == 384 && int64_t(tokens) * topk >= 64 * masters && tokens <= 16384;
+        return masters * ranks == 384 && int64_t(tokens) * topk >= 64 * masters && tokens <= 32768;
     if (groups != masters)
         return false;
     // EP32 can include redundant experts packed with the local weights.
