@@ -1,4 +1,7 @@
 #pragma once
+#ifdef DG_MHC_434
+#include <deep_gemm/impls/ppu0015_mega_mhc434.cuh>
+#else
 #include <type_traits>
 #include <hggc_runtime.h>
 #include <hggc_bf16.h>
@@ -24,6 +27,7 @@ struct Args {
     uint32_t* y_fp4_sf = nullptr;
     int8_t* y_int8 = nullptr;
     float* y_int8_sf = nullptr;
+    int* split_counters = nullptr;
 };
 }
 
@@ -5756,3 +5760,5 @@ __device__ __forceinline__ void ppu0015_mega_mhc_device(Args a) {
 }
 
 #endif // DG_MHC_ARGS_ONLY
+
+#endif

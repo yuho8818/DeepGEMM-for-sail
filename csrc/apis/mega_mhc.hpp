@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 #include "../jit_kernels/impls/ppu0010/mega_mhc.hpp"
+#include "../jit_kernels/impls/ppu0010/mega_mhc434.hpp"
 #include "../utils/math.hpp"
 
 namespace deep_gemm::mega_mhc {
@@ -177,11 +178,6 @@ static void mega_mhc(
     }
     const int num_sms = get_num_sms();
     const int tensor_cu_count = tc01 && !shifted ? device_runtime->get_tensor_cu_count() : 0;
-    const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
-        y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
-        at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value(),
-        y_int8.has_value(),
-        shared_expert.has_value());
     const auto& y_primary_sf = y_token_sf.has_value() ? y_token_sf :
                                y_routed_sf.has_value() ? y_routed_sf : y_gemm_sf;
     if (shared_expert) {
@@ -207,7 +203,20 @@ static void mega_mhc(
         y_fp4_sf ? static_cast<uint32_t*>(y_fp4_sf->data_ptr()) : nullptr,
         y_int8 ? y_int8->data_ptr<int8_t>() : nullptr,
         y_int8_sf ? y_int8_sf->data_ptr<float>() : nullptr};
-    run_mega_mhc(plan, args, x.options());
+    if (shared_expert) {
+        const auto plan = select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
+            y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
+            at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value(),
+            y_int8.has_value(),
+            shared_expert.has_value());
+        run_mega_mhc(plan, args, x.options());
+    } else {
+        const auto plan = mhc434::select_mega_mhc_plan(t, h, num_sinkhorn_iters, num_sms, tensor_cu_count, tc01,
+            y_bf16.has_value(), y_fp8.has_value(), shared_sf_block_m, y_token_sf.has_value(),
+            at::cuda::getCurrentDeviceProperties()->multiProcessorCount, shifted, y_fp4.has_value(),
+            y_int8.has_value());
+        mhc434::run_mega_mhc(plan, args, x.options());
+    }
 }
 
 static void register_apis(pybind11::module_& m) {
