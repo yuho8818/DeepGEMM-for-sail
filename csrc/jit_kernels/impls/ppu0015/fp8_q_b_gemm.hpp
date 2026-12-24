@@ -60,7 +60,7 @@ public:
 
     static auto compile_key(const Args& args) {
         return std::tuple_cat(Base::compile_key(args.base),
-                              std::make_tuple(args.native_q8, args.packet_store, args.prefetch_next,
+                              std::make_tuple(args.base.launch_info.kernel_name, args.native_q8, args.packet_store, args.prefetch_next,
                                               args.split_index, args.tail_factor, args.full_rows,
                                               args.unroll_k(), args.vector_rope(), args.single_tile(), args.short_tail,
                                               args.prefill_alignment));
@@ -94,10 +94,45 @@ public:
         } else if (args.unroll_k()) {
             code.insert(0, "#define DG_Q_B_UNROLL_K3 1\n");
         }
+        // Only the native 256x32768x1280 auto-selected kernel has this JIT name.
+        // The static schedule assigns RoPE work to CTAs without tail work.
+        if (args.base.launch_info.kernel_name == "ppu0015_fp8_gemm_nt_q_b_wi") {
+            // Dimensions and strides are constants. Keep just the seven variable
+            // addresses in the argument list, in the order used by launch_impl.
+            const auto entry = code.rfind("extern \"C\"");
+            DG_HOST_ASSERT(entry != std::string::npos);
+            code.resize(entry);
+            code.insert(0, "#define DG_B64_QB 1\n");
+            code += R"(
+extern "C" __global__ __launch_bounds__(GemmKernel::MaxThreadsPerBlock)
+void ppu0015_fp8_gemm_nt_q_b_wi(const ElementA* a, const float* sa, const ElementB* b, const float* sb,
+                        cutlass::float_e4m3_t* d, const int32_t* positions, const float* angles) {
+    extern __shared__ __align__(128) char smem[];
+    typename GemmKernel::Params params{};
+    params.mainloop.ptr_A = a;
+    params.mainloop.ptr_B = b;
+    params.mainloop.ptr_scale_A = sa;
+    params.mainloop.ptr_scale_B = sb;
+    params.epilogue.ptr_D = d;
+    params.epilogue.positions = positions;
+    params.epilogue.angles = angles;
+    GemmKernel op;
+    op(params, smem);
+}
+}
+)";
+        }
         return code;
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& configs, Args args) {
+        if (args.base.launch_info.kernel_name == "ppu0015_fp8_gemm_nt_q_b_wi") {
+            const auto& main = args.kernel_params.mainloop;
+            const auto& out = args.kernel_params.epilogue;
+            DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, main.ptr_A, main.ptr_scale_A,
+                main.ptr_B, main.ptr_scale_B, out.ptr_D, out.positions, out.angles));
+            return;
+        }
         DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, configs, args.kernel_params));
     }
 };
@@ -184,7 +219,8 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
     auto sa = cute::make_stride(int64_t(k), cute::Int<1>{}, int64_t(m) * k);
     auto sb = cute::make_stride(int64_t(k), cute::Int<1>{}, int64_t(n) * k);
     auto sd = cute::make_stride(int64_t(32768), cute::Int<1>{}, int64_t(m) * 32768);
-    const std::string name = "ppu0015_fp8_gemm_nt_q_b";
+    const bool fixed = aligned_q8 && m == 256 && device_runtime->get_prop()->multiProcessorCount == 39;
+    const std::string name = fixed ? "ppu0015_fp8_gemm_nt_q_b_wi" : "ppu0015_fp8_gemm_nt_q_b";
     Runtime::Base::Args base{};
     base.type_info = "cutlass::float_e4m3_t";
     base.launch_info = {bm, bn, bk, wm, wn, bk, dense_s2, stages,

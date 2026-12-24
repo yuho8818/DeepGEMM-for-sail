@@ -51,8 +51,11 @@ template <typename Element,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue, class BlockSync = DefaultBlockSync,
           bool UseCPrefetchPipeline = false, typename COutput = Element,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, bool SplitWeightLoad = false>
 struct Mainloop {
+  static_assert(!SplitWeightLoad || (OverlapPrologue && !UseCPrefetchPipeline));
+  static constexpr int WeightWarp = SplitWeightLoad ? 1 : 0;
+  static constexpr int PreloadStages = SplitWeightLoad ? (STAGES == 4 ? 4 : 2) : 1;
   static_assert(!PrefetchCInPrologue || UseCPrefetchPipeline, "C prefill requires paired A/B stages");
   // ---- Constants derived from the MMA atom + tile config ----
   static constexpr int kMmaM = MmaAtom::kMmaM;
@@ -139,12 +142,16 @@ struct Mainloop {
     cutlass::platform::conditional_t<UseCPrefetchPipeline, CPrefetchParams, EmptyCPrefetchParams> c;
   };
 
-  static __device__ __forceinline__ void load_ab(
-      Element* a, Element* b, Params const& p, int m, int n, int k) {
+  static __device__ __forceinline__ void load_a(
+      Element* a, Params const& p, int m, int k) {
     if constexpr (S2RAtomA::kTrans)
       G2SAtomA::load(a, p.ptr_A, p.K, p.lda, k, m);
     else
       G2SAtomA::load(a, p.ptr_A, p.M, p.lda, m, k);
+  }
+
+  static __device__ __forceinline__ void load_b(
+      Element* b, Params const& p, int n, int k) {
     if constexpr (S2RAtomB::kTrans)
       G2SAtomB::load(b, p.ptr_B, p.K, p.ldb, k, n);
     else
@@ -236,7 +243,10 @@ struct Mainloop {
     }
     if (issue_g2s) {
       if (warp_id == 0) {
-        load_ab(g2s_smem_a, g2s_smem_b, params, m_offset, n_offset, k_offset_next);
+        load_a(g2s_smem_a, params, m_offset, k_offset_next);
+      }
+      if (warp_id == WeightWarp) {
+        load_b(g2s_smem_b, params, n_offset, k_offset_next);
       }
     }
     else if constexpr (UseCPrefetchPipeline) {
@@ -515,7 +525,8 @@ struct Mainloop {
     for (int s = 0; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
       if (warp_id == 0) {
         const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
-        load_ab(a_slot(smem, slot), b_slot(smem, slot), params, m_offset, n_offset, k_tile_to_load * BLOCK_K);
+        load_a(a_slot(smem, slot), params, m_offset, k_tile_to_load * BLOCK_K);
+        load_b(b_slot(smem, slot), params, n_offset, k_tile_to_load * BLOCK_K);
       }
       cutlass::arch::cp_async_fence();
       ++k_tile_to_load;
@@ -560,43 +571,64 @@ struct Mainloop {
                                      total_k_tiles, first_stage);
     } else {
       // Retain the original noC prologue body for executable-byte stability.
-      k_tile_to_load = OverlapPrologue ? 1 : 0;
-      int s_start = OverlapPrologue ? 1 : 0;
+      k_tile_to_load = OverlapPrologue ? PreloadStages : 0;
+      int s_start = OverlapPrologue ? PreloadStages : 0;
       #pragma unroll
       for (int s = s_start; s < STAGES && k_tile_to_load < total_k_tiles; ++s) {
+        const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
         if (warp_id == 0) {
-          const int slot = UseCPrefetchPipeline ? (first_stage + s) % STAGES : s;
-          load_ab(a_slot(smem, slot), b_slot(smem, slot), params, m_offset, n_offset, k_tile_to_load * BLOCK_K);
+          load_a(a_slot(smem, slot), params, m_offset, k_tile_to_load * BLOCK_K);
+        }
+        if (warp_id == WeightWarp) {
+          load_b(b_slot(smem, slot), params, n_offset, k_tile_to_load * BLOCK_K);
         }
         cutlass::arch::cp_async_fence();
         ++k_tile_to_load;
       }
     }
-    if constexpr (PrefetchCInPrologue) {
-      if (params.c.source || k_tile_to_load >= STAGES)
+    // With a full four-stage LM-head ring, the wait<2> and block barrier
+    // on K tile 79 already made the next tile's slot 0 visible to all warps.
+    constexpr bool full_ring = SplitWeightLoad && STAGES == PreloadStages;
+    if (!full_ring || n_offset < int(gridDim.x) * BLOCK_N) {
+      if constexpr (PrefetchCInPrologue) {
+        if (params.c.source || k_tile_to_load >= STAGES)
+          cutlass::arch::cp_async_wait<STAGES - 1>();
+        else
+          cutlass::arch::cp_async_wait<0>();
+      } else if (k_tile_to_load >= STAGES) {
         cutlass::arch::cp_async_wait<STAGES - 1>();
-      else
+      } else {
         cutlass::arch::cp_async_wait<0>();
-    } else if (k_tile_to_load >= STAGES) {
-      cutlass::arch::cp_async_wait<STAGES - 1>();
-    } else {
-      cutlass::arch::cp_async_wait<0>();
+      }
+      BlockSync::sync();
     }
-    BlockSync::sync();
 
     int read_stage = first_stage;
 
     uint32_t a_reg[2][kMmasPerWarpM][4];
     uint32_t b_reg[2][kMmasPerWarpN][4];
 
-    for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) {
+    const auto step = [&](int k_iter) {
       bool issue_g2s = (k_tile_to_load < total_k_tiles);
       int next_read_stage = (read_stage + 1 >= STAGES) ? 0 : read_stage + 1;
 
+      int load_n = n_offset, load_k = k_tile_to_load;
+      if constexpr (SplitWeightLoad) {
+        // With one M tile the persistent scheduler advances N by gridDim.x.
+        // Start the next tile in slot 0. The 4-stage ring starts at K tile
+        // 76, the 3-stage ring at 78. Never read past output tile 504.
+        constexpr int start = 5120 / BLOCK_K - PreloadStages;
+        static_assert(start % STAGES == 0 && PreloadStages <= STAGES);
+        if (k_iter >= start) {
+          load_n += int(gridDim.x) * BLOCK_N;
+          load_k = k_iter - start;
+          issue_g2s = load_n < params.N;
+        }
+      }
       mma_tile(read_stage, warp_row, warp_col, warp_k, smem, accum,
                warp_id, issue_g2s,
                a_slot(smem, read_stage), b_slot(smem, read_stage),
-               params, m_offset, n_offset, k_tile_to_load * BLOCK_K,
+               params, m_offset, load_n, load_k * BLOCK_K,
                /*skip_preload=*/ (k_iter > 0),
                /*next_stage=*/ next_read_stage,
                a_reg, b_reg);
@@ -604,23 +636,52 @@ struct Mainloop {
 
       if (issue_g2s) ++k_tile_to_load;
       if (++read_stage >= STAGES) read_stage = 0;
+    };
+    if constexpr (SplitWeightLoad) {
+      // The LM head has 80 K tiles. Peel the first ring and the drain so
+      // the steady state has constant slot indices and no tail checks.
+      static_assert((STAGES == 3 || STAGES == 4) && BLOCK_K == 64 && !UseCPrefetchPipeline);
+      constexpr int tiles = 5120 / BLOCK_K;
+      constexpr int drain = STAGES + tiles % STAGES;
+      #pragma unroll
+      for (int i = 0; i < STAGES; ++i) step(i);
+      #pragma unroll 1
+      for (int i = STAGES; i < tiles - drain; i += STAGES) {
+        #pragma unroll
+        for (int slot = 0; slot < STAGES; ++slot) {
+          read_stage = slot;
+          step(i + slot);
+        }
+      }
+      #pragma unroll
+      for (int i = tiles - drain; i < tiles; ++i) step(i);
+    } else {
+      for (int k_iter = 0; k_iter < total_k_tiles; ++k_iter) step(k_iter);
     }
 
-    cutlass::arch::cp_async_wait<0>();
+    // Keep LM-head preloads in flight across the epilogue. The next
+    // iteration issues only the missing slots. The last tile issues empty
+    // groups so that earlier copies retire in the same FIFO order.
+    if constexpr (!SplitWeightLoad)
+      cutlass::arch::cp_async_wait<0>();
     BlockSync::sync();
   }
 
-  /// Issue stage-0 G2S for a single tile. Called by the kernel's overlap loop.
-  /// Only warp 0 issues; all warps observe the fence.
+  /// Seed the first LM-head tile, or the ordinary overlap path.
+  /// All warps observe the fence, including when warp 1 issues B.
   static __device__ __forceinline__ void issue_prologue_stage0(
       char* smem, int warp_id, Params const& params,
       int m_offset, int n_offset) {
     Element* smem_a = reinterpret_cast<Element*>(smem);
     Element* smem_b = smem_a + STAGES * BLOCK_M * BLOCK_K;
-    if (warp_id == 0) {
-      load_ab(smem_a, smem_b, params, m_offset, n_offset, 0);
+    #pragma unroll
+    for (int j = 0; j < PreloadStages; ++j) {
+      if (warp_id == 0)
+        load_a(smem_a + j * BLOCK_M * BLOCK_K, params, m_offset, j * BLOCK_K);
+      if (warp_id == WeightWarp)
+        load_b(smem_b + j * BLOCK_N * BLOCK_K, params, n_offset, j * BLOCK_K);
+      cutlass::arch::cp_async_fence();
     }
-    cutlass::arch::cp_async_fence();
   }
 };
 

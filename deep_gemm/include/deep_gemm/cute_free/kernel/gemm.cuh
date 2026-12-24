@@ -57,7 +57,7 @@ template <typename Element_,
           int WARP_M, int WARP_N, int WARP_K, int STAGES,
           bool DenseS2Opt, bool OverlapPrologue,
           typename GemmTypeTag, bool NonPersistent = false, bool WithC = false,
-          bool PrefetchCInPrologue = false>
+          bool PrefetchCInPrologue = false, bool SplitWeightLoad = false>
 struct GemmKernel {
   // ---- Injected atoms / types ----
   using Element  = Element_;
@@ -88,7 +88,7 @@ struct GemmKernel {
   using Mainloop = mainloop::Mainloop<
       Element, G2SAtomA, G2SAtomB, S2RAtomA, S2RAtomB, MmaAtom,
       BLOCK_M, BLOCK_N, BLOCK_K, WARP_M, WARP_N, WARP_K, STAGES, DenseS2Opt, OverlapPrologue,
-      mainloop::DefaultBlockSync, kUseCPrefetchPipeline, ElementOutput, PrefetchCInPrologue>;
+      mainloop::DefaultBlockSync, kUseCPrefetchPipeline, ElementOutput, PrefetchCInPrologue, SplitWeightLoad>;
 
   static constexpr GemmType kGemmType = GemmTypeTag::value;
 
@@ -195,7 +195,14 @@ struct GemmKernel {
   __device__ void operator()(Params const& params, char* smem) {
     if constexpr (WithC)
       run(params.common, smem, params.ptr_C);
-    else
+    else if constexpr (SplitWeightLoad) {
+      // The host selects this variant only for the contiguous B64 LM head.
+      static_assert(BLOCK_M == 256 && BLOCK_N == 256 && BLOCK_K == 64 && (STAGES == 3 || STAGES == 4));
+      constexpr int m = 256, n = 129280, k = 5120;
+      const Params head{params.ptr_A, params.ptr_B, params.ptr_D, m, n, k, k, k, n,
+                        DenseGemmTileSchedulerParams(m, n, k)};
+      run(head, smem, nullptr);
+    } else
       run(params, smem, nullptr);
   }
 
@@ -257,7 +264,8 @@ struct GemmKernel {
         tile_valid = scheduler.fetch_next_work(m_block, n_block);
         int m_next = static_cast<int>(m_block) * BLOCK_M;
         int n_next = static_cast<int>(n_block) * BLOCK_N;
-        if (tile_valid) {
+        // The LM head issued these loads during the previous tile's drain.
+        if (tile_valid && !SplitWeightLoad) {
           Mainloop::issue_prologue_stage0(smem, warp_id, ml_params, m_next, n_next);
         }
 

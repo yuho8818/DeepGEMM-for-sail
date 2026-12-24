@@ -50,6 +50,25 @@ inline void fp8_gemm_nt_q_b(const std::pair<torch::Tensor, torch::Tensor>& a,
                     "Q_B RoPE inputs must be contiguous on the input device");
         pos = p.data_ptr<int32_t>(); cache = c.data_ptr<float>();
     }
+    // Short native Q8 batches keep one M tile and use a shallower pipeline.
+    const bool tuned = native && !configs && get_num_sms() == 39 &&
+                       device_runtime->get_prop()->multiProcessorCount == 39;
+    if (tuned && (m == 64 || m == 96)) {
+        ConfigTuple tile{39, int(m), 256, 128, m == 64 ? 16 : 32, 64, m == 64 ? 3 : 2, {0, 0, 0}};
+        launch_fp8_q_b(aq, as, bq, bs, out, pos, cache, true, tile);
+        return;
+    }
+    // Each slab reuses the packet-interleaved 256-row Q8 kernel. Slice positions
+    // together with the activations, keeping the shared RoPE table intact.
+    if (tuned && (m == 384 || m == 512 || m == 768 || m == 1024) &&
+        reinterpret_cast<uintptr_t>(cache) % 16 == 0) {
+        for (int i = 0; i < m; i += 256) {
+            const int rows = m - i < 256 ? 128 : 256;
+            launch_fp8_q_b(aq.narrow(0, i, rows), as.narrow(0, i, rows), bq, bs,
+                           out.narrow(0, i, rows), pos + i, cache, true);
+        }
+        return;
+    }
     launch_fp8_q_b(aq, as, bq, bs, out, pos, cache, native, configs);
 }
 

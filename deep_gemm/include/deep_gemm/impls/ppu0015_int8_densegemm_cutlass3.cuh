@@ -12,6 +12,7 @@
 // int8_gemm_cutlass3.cuh) so this header no longer depends on the group-GEMM
 // header. The direct underlying includes below mirror int8_gemm_cutlass3.cuh.
 #include <cutlass/cutlass.h>
+#include <deep_gemm/impls/b64_aiu.cuh>
 #include <cutlass/arch/arch.h>
 #include <cutlass/arch/mma.h>
 #include <cutlass/gemm/dispatch_policy.hpp>
@@ -192,7 +193,14 @@ struct CollectiveMma<
   static_assert(DispatchPolicy::Stages >= 2, "CpAsync mainloop must have at least 2 stages in the pipeline.");
 
   struct SharedStorage {
+#ifdef DG_B64_QB
+    // Keep B at the same address for M256 and M128. The previous full
+    // tile's activation slots 2/3 are still live when the tail is issued.
+    static_assert(DispatchPolicy::Stages == 4 && CTA_K == 128 && CTA_N == 256);
+    cute::array_aligned<ElementA, 4 * 256 * 128> smem_a;
+#else
     cute::array_aligned<ElementA, cute::cosize_v<SmemLayoutA>> smem_a;
+#endif
     cute::array_aligned<ElementB, cute::cosize_v<SmemLayoutB>> smem_b;
   };
 
@@ -312,6 +320,27 @@ struct CollectiveMma<
   static constexpr bool PrefillQ8 = false;
   static constexpr bool FullQ8Prefill = false;
 #endif
+
+  // The B64 Q-B JIT unit contains only K1280 FP8 full and half-M tiles.
+  template <class A, class AG, class AS, class B, class BG, class BS>
+  static CUTLASS_DEVICE void load_pair(A const& a, AG const& ag, AS as,
+                                      B const& b, BG const& bg, BS bs, int warp) {
+#ifdef DG_B64_QB
+    static_assert((CTA_M == 128 || CTA_M == 256) && CTA_K == 128 && sizeof(ElementB) == 1);
+    if (warp == 0)
+      copy(a, ag, as);
+    // Split the two issue streams on the short terminal tile.
+    if (warp == (CTA_M == 128 ? 1 : 0)) {
+      const auto coord = bg.data().coord_;
+      deep_gemm::b64_load_strip<CTA_N, 1280, true>(
+          cute::raw_pointer_cast(bs.data()), bg.data().ptr_.get(),
+          int(get<0>(coord)), int(get<1>(coord)), 32768);
+    }
+#else
+    copy_aiu<SplitAIU>(a, ag, static_cast<AS&&>(as), b, bg, static_cast<BS&&>(bs), warp);
+#endif
+  }
+
 
   // During the Q-B drain, stage 2 holds the scales. Prefill also reuses
   // stage 3, freed one K tile before stages 0 and 1.
@@ -442,10 +471,14 @@ struct CollectiveMma<
     // Start async loads for all pipes but the last
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
+#ifdef DG_B64_QB
+      if (k_pipe >= 2) {
+#else
       if (!initialized || k_pipe >= 2) {
+#endif
         // Preserve the commit order even for stages filled by the previous tile.
         if (k_tile_count > 0 && !(initialized && (PrefillQ8 || (Prefill && k_pipe == 3)))) {
-          copy_aiu<SplitAIU>(
+          load_pair(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
             warp_idx
@@ -540,7 +573,11 @@ struct CollectiveMma<
     // PREFETCH register pipeline
     if (K_BLOCK_MAX > 1) {
       // For steady-state prefill, the preceding tile already waited for stage 0.
+#if defined(DG_B64_QB)
+      if (!initialized) {
+#else
       if (!Prefill || !initialized) {
+#endif
         cp_async_wait<DispatchPolicy::Stages-1>();
         __syncthreads();
       }
@@ -556,7 +593,7 @@ struct CollectiveMma<
 #endif
     }
 
-#if defined(DG_Q_B_PREFILL) || defined(DG_Q_B_UNROLL_K3)
+#if defined(DG_Q_B_PREFILL) || defined(DG_Q_B_UNROLL_K3) || defined(DG_B64_QB)
     constexpr bool prefetch_on_drain = CTA_M == 256;
     static_assert(CTA_K == 128 && DispatchPolicy::Stages == 4);
 #else
@@ -643,7 +680,7 @@ CUTLASS_PRAGMA_UNROLL
         }
 
         if (k_tile_count > 0) {
-          copy_aiu<SplitAIU>(
+          load_pair(
             gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,smem_pipe_write),
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
@@ -688,6 +725,15 @@ CUTLASS_PRAGMA_UNROLL
       #pragma unroll
       for (int k = drain; k < 10; ++k) step_k();
     } else {
+#if defined(DG_B64_QB)
+      if constexpr (CTA_M == 128) {
+        #pragma unroll
+        for (int k = 1; k < 10; ++k) step_k();
+      } else {
+        #pragma unroll 2
+        for (int k = 1; k < 10; ++k) step_k();
+      }
+#else
 #if defined(DG_Q_B_UNROLL_K3)
       #pragma unroll 3
 #else
@@ -695,6 +741,7 @@ CUTLASS_PRAGMA_UNROLL
 #endif
       while (k_tile_count > -DispatchPolicy::Stages)
         step_k();
+#endif
     }
 
     // For the Q-B drain path the wait<2> and barrier at K9 already cover
@@ -740,7 +787,13 @@ CUTLASS_PRAGMA_UNROLL
     // K8 and K9 committed the next tile's stages 0 and 1. Wait for 0
     // before the scale-read barrier, leaving 1 in flight. Stage 2 can now
     // overlap the FP8 epilogue. Its commit stays in the next prologue.
+#if defined(DG_B64_QB)
+    // The next tile's stage 0 must be visible before consuming its first
+    // fragment. Stage 1 remains in flight across the current packet stores.
+    if constexpr (CTA_M == 256) cp_async_wait<1>();
+#else
     if constexpr (Prefill) cp_async_wait<1>();
+#endif
     __syncthreads();
     if constexpr (PrefillQ8) prefetch_callback(2);
     // if(thread0()) {

@@ -560,7 +560,9 @@ __global__ void {10}(typename deep_gemm::Kernel::Params params{19}) {{
             std::is_same_v<ElementOutput, float> ? "float" : "cutlass::bfloat16_t",
             use_packed_store ? "true" : "false",
             info.b_cache_policy, info.nonpersistent ? "true" : "false", header, kernel,
-            info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
+            info.kernel_name == "ppu0015_bf16_deep_gemm_cute_free_ovlp_b64"
+                ? ", false, false, false, false, true"
+                : info.layout.nt() ? (WithC ? (info.prefetch_c_in_prologue ? ", true, true" : ", true") : "")
                              : fmt::format(", {}, {}, {}, {}", WithC, WithC && info.prefetch_c_in_prologue,
                                            info.layout.a_m_major, info.layout.b_n_major),
             kRowBias ? ", const deep_gemm::Kernel::ElementOutput* bias" : "",
@@ -900,7 +902,10 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         const int num_tiles = tiles_m * tiles_n;
         const int blocks_per_wave = num_sms_new * blocks_per_cu;
         const int waves = blocks_per_wave > 0 ? (num_tiles + blocks_per_wave - 1) / blocks_per_wave : 0;
-        bool overlap_on = (waves > 3) && (k <= 2048);
+        const bool b64_head = !WithC && layout.nt() && use_memory_policies && num_sms_new == 39 &&
+            m == 256 && n == 129280 && k == 5120 && block_m == 256 && block_n == 256 &&
+            block_k == 64 && num_stages == 3 && device_runtime->get_prop()->multiProcessorCount == 39;
+        bool overlap_on = (waves > 3) && (k <= 2048 || b64_head);
         MemoryExecutionPolicy memory_policy;
         if (use_memory_policies) {
             const auto prop = device_runtime->get_prop();
@@ -975,6 +980,15 @@ static void bf16_gemm_impl(const torch::Tensor& lhs, const torch::Tensor& rhs, c
         std::string cute_free_kernel_name =
             overlap_on ? "ppu0015_bf16_deep_gemm_cute_free_ovlp" : "ppu0015_bf16_deep_gemm_cute_free";
         if constexpr (WithC) cute_free_kernel_name += "_with_c";
+        if (b64_head && overlap_on && !nonpersistent && warp_k == 64 &&
+            warp_m == 64 && warp_n == 64) {
+            cute_free_kernel_name += "_b64";
+            if constexpr (std::is_same_v<ElementOutput, float>) {
+                // A fourth 64 KiB slot still leaves one resident CTA on M890P.
+                num_stages = 4;
+                smem_cute_free = num_stages * (block_m + block_n) * block_k * sizeof(cutlass::bfloat16_t);
+            }
+        }
         auto args = typename CuteRuntime::Args{
             .launch_info = {block_m, block_n, block_k, warp_m, warp_n, warp_k, /*dense_s2_opt=*/true, num_stages,
                             "Normal", "Default", cute_free_kernel_name, enable_sbo_overlap, overlap_on,

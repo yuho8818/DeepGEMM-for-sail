@@ -16,6 +16,7 @@
 #include "../../../utils/layout_type_name.hpp"
 #include "cute/arch/mma.hpp"
 #include "../../heuristics/ppu0010/common_int8.hpp"
+#include "../ppu0015/b64_projection.hpp"
 #include <deep_gemm/scheduler/scheduler_cutlass3.cuh>
 #include <deep_gemm/scheduler/densegemm_scheduler_cutlass3.cuh>
 #include <deep_gemm/common/gemm_occ_model.cuh>
@@ -1277,7 +1278,8 @@ static void gemm_a8w8_per_channel_nt(const torch::Tensor& lhs, const torch::Tens
         lhs.scalar_type() == torch::kFloat8_e4m3fn &&
         !deep_gemm_lut::get_runtime_config(
             m, n, k, 1, GemmType::Normal, deep_gemm_lut::RuntimeLutKind::FP8Channelwise).has_value() &&
-        try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms)) {
+        (try_b64_projection(lhs, lhs_scales, rhs, rhs_scales, out, 1, m, n, k, num_sms) ||
+         try_launch_fp8_cute_free<false>(lhs, lhs_scales, rhs, rhs_scales, out, m, n, k, 1, num_sms))) {
         return;
     }
 

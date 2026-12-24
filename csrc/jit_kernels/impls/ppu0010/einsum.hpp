@@ -181,6 +181,8 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
             deep_gemm_int8::get_smem_config(nst, k, bm, bn, bk, 1));
     } else {
         if (is_ppu1v5_device()) {
+            if (!c && try_b64_projection(a, sfa, b, sfb, d, groups, m, n, k, num_sms, expr))
+                return;
             selected_config = deep_gemm_int8::get_best_configs_dense_ppu1v5(m, n, k, groups, num_sms);
         } else {
             selected_config = deep_gemm_int8::get_best_configs(

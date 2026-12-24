@@ -350,7 +350,9 @@ inline deep_gemm_adaptive::AdaptiveResult select_dense_bf16_tile(int m, int n, i
     struct TileEntry {
         int m, n, k, bm, bn, bk, wm, wn, stages;
     };
-    static constexpr std::array<TileEntry, 4> measured_tiles{{
+    static constexpr std::array<TileEntry, 5> measured_tiles{{
+        // B64 LM head, 505 tiles fill 13 waves on 39 CUs.
+        {256, 129280, 5120, 256, 256, 64, 64, 64, 3},
         {32, 7168, 12288, 32, 192, 64, 16, 32, 6},
         {32, 7168, 8192,  32, 192, 64, 32, 16, 6},
         {64, 7168, 8192,  64, 192, 64, 32, 32, 7},

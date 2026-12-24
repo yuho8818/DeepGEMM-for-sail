@@ -28,7 +28,7 @@ def rope_reference(raw, positions, cache):
 
 
 @torch.inference_mode()
-def check_outputs(weights, m, configs=None):
+def check_outputs(weights, m, configs=None, *, offset_cache=False):
     w, s, wp, sp = weights
     a = (torch.randn(m, 1280, device='cuda') * 32).to(torch.float8_e4m3fn)
     scale = (.02 * (1 + torch.arange(m, device='cuda').float()[:, None] % 13 / 17)).contiguous()
@@ -44,6 +44,12 @@ def check_outputs(weights, m, configs=None):
     positions = (torch.arange(m, device='cuda') % 4).int()
     angle = torch.arange(128, device='cuda').float().view(4, 32) * .013
     cache = torch.cat((angle.cos(), angle.sin()), -1).contiguous()
+
+    if offset_cache:
+        # Contiguous FP32 with a one-element storage offset must use scalar RoPE reads.
+        storage = cache.new_empty(cache.numel() + 1)
+        cache = storage[1:].view_as(cache).copy_(cache)
+        assert cache.is_contiguous() and cache.data_ptr() % 16 == 4
 
     def original():
         dg.fp8_gemm_nt((a, scale), (w, s), reference, configs=configs)
@@ -63,7 +69,9 @@ def check_outputs(weights, m, configs=None):
         dg.fp8_gemm_nt_q_b((a, scale), (wp, sp), other, positions, shifted, configs=configs)
         assert torch.equal(native.view(torch.uint8), other.view(torch.uint8))
     # Covers both ends of large M without a multi-GB CPU reference allocation.
-    rows = torch.tensor(sorted(set(range(min(m, 8))) | set(range(max(0, m - 8), m))), device='cuda')
+    # Check both halves of every rotated B64 tile, including the RoPE columns.
+    rows = (torch.arange(m, device='cuda') if m == 256 else
+            torch.tensor(sorted(set(range(min(m, 8))) | set(range(max(0, m - 8), m))), device='cuda'))
     def check_native():
         assert (guard == 0xA5).all()
         expected = rope_reference(reference.index_select(0, rows), positions.index_select(0, rows), cache)
@@ -102,6 +110,18 @@ class TestQB(unittest.TestCase):
                 check_outputs(self.weights, m, config)
 
     def test_b64_packet_replay(self):
+        # Cross the native Q8 prefetch boundary in both directions. Include
+        # partial rows in the split tail and exercise reuse after a full tile.
+        for m in (191, 192, 241, 256, 257, 192):
+            with self.subTest(m=m):
+                check_outputs(self.weights, m)
+
+    def test_b64_explicit_then_auto(self):
+        # The explicit geometry matches the fast path, but uses its own JIT key.
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        check_outputs(self.weights, 256, (sms, 256, 256, 128, 64, 64, 4, (262144, 128, 0)))
+        check_outputs(self.weights, 256)
+        check_outputs(self.weights, 256, offset_cache=True)
         check_outputs(self.weights, 256)
 
     @torch.inference_mode()

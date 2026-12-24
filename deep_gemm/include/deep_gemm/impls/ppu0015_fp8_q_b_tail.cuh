@@ -110,6 +110,112 @@ class TailKernel : public cutlass::gemm::kernel::DenseGemmKernel<
 public:
     using Params = typename Base::Params;
 
+#ifdef DG_B64_QB
+    CUTLASS_DEVICE void operator()(Params const& input, char* smem) {
+        static_assert(BM == 256 && BK == 128 && Factor == 2 && Output::kFullRows);
+        static_assert(sizeof(typename TailMainloop::SharedStorage) <= Base::SharedStorageSize);
+        // Three rounds of 39 full tiles and 22 half tiles cover N exactly.
+        // Start at tile 89 so logical CTAs 23..38 process RoPE in round
+        // one, overlapping their packet stores with the next tile's loads.
+        // CTAs 0..10 and 11..21 own opposite row halves of tiles 78..88.
+        // Each warp still writes a full 16-byte FP8 packet.
+        constexpr int CUs = 39, Shift = 89, Full = 3 * CUs, Tiles = 32768 / BN;
+        auto params = input;
+        params.mainloop.dA = make_stride(int64_t(1280), _1{}, int64_t(1280 * 256));
+        params.mainloop.dB = make_stride(int64_t(1280), _1{}, int64_t(1280 * 32768));
+        params.epilogue.dD = make_stride(int64_t(32768), _1{}, int64_t(32768 * 256));
+        const auto problem = make_shape(256u, 32768u, 1280u, 1u);
+        // Spread the fourth assignments across the launch. Stride 25 is
+        // coprime to 39, so each logical CTA is assigned exactly once.
+        const int tid = threadIdx.x, cta = (25 * int(blockIdx.x)) % CUs;
+        constexpr int TailCount = (Tiles - Full) * Factor;
+        static_assert(Tiles - Full == 11 && TM == 128 && BN == 256);
+        const int m = cta / (Tiles - Full);
+        const int n = (Full + Shift) % Tiles + cta % (Tiles - Full);
+        // Seed both slots before entering the loop. The first K128 activation
+        // is a cooperative 16-byte copy in the same XOR layout as the AIU.
+        constexpr int BBase = 4 * BM * BK;
+        const int warp = cutlass::canonical_warp_idx_sync();
+        #pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            auto* dst = smem + st * BM * BK;
+            if (warp == 1)
+                b64_load_strip<BN, 1280, true>(smem + BBase + st * BN * BK, params.mainloop.ptr_B,
+                                              st * BK, ((cta + Shift) % Tiles) * BN, 32768);
+            if (st == 0) {
+                using Copy = PPU_CP_ASYNC_CACHEALWAYS<uint4>;
+                const auto* src = reinterpret_cast<const uint4*>(params.mainloop.ptr_A);
+                #pragma unroll
+                for (int i = tid; i < BM * 8; i += 512)
+                    Copy::copy(src[(i / 8) * (1280 / 16) + i % 8],
+                               reinterpret_cast<uint4*>(dst)[i ^ ((i / 8) & 7)]);
+            } else if (warp == 0) {
+                b64_load_strip<BM, 1280, false>(dst, params.mainloop.ptr_A, st * BK);
+            }
+            cp_async_fence();
+        }
+        Mainloop mainloop(params.mainloop, take<0, 3>(problem));
+        auto load = [&](int col) {
+            return mainloop.load_init(problem, make_coord(0, col, _, 0), params.mainloop, 256,
+                                      0, 0, params.mainloop.ptr_A, params.mainloop.ptr_B);
+        };
+        TiledMma mma;
+        auto residue = make_tuple(BM, BN, 0);
+        using Block = Shape<Int<BM>, Int<BN>, Int<BK>>;
+        Output epilogue(params.epilogue, *reinterpret_cast<typename Output::SharedStorage*>(smem));
+        #pragma unroll 1
+        for (int step = 0; step < 3; ++step) {
+            const int col = (cta + step * CUs + Shift) % Tiles;
+            auto loads = load(col);
+            auto accum = make_fragment_like<float>(partition_fragment_C(mma, take<0, 2>(Block{})));
+            clear(accum);
+            auto prefetch = [&](int st) {
+                if (step < 2 || cta < TailCount) {
+                    if (warp == 0) {
+                        if (step < 2)
+                            b64_load_strip<BM, 1280, false>(smem + st * BM * BK, params.mainloop.ptr_A, st * BK);
+                        else
+                            b64_load_strip<TM, 1280, false>(smem + st * TM * BK, params.mainloop.ptr_A,
+                                                           st * BK, m * TM, 256);
+                    }
+                    if (warp == 1) {
+                        if (step < 2)
+                            b64_load_strip<BN, 1280, true>(smem + BBase + st * BN * BK, params.mainloop.ptr_B,
+                                                          st * BK, ((col + CUs) % Tiles) * BN, 32768);
+                        else
+                            b64_load_strip<BN, 1280, true>(smem + BBase + st * BN * BK, params.mainloop.ptr_B,
+                                                          st * BK, n * BN, 32768);
+                    }
+                }
+            };
+            mainloop(accum, loads, accum, make_coord_iterator(shape<2>(get<0>(loads))), 1280 / BK,
+                     residue, tid, smem, step > 0, prefetch);
+            epilogue(problem, Block{}, make_coord(0, col, _, 0), accum, mma, residue, tid, smem);
+        }
+        if (cta >= TailCount) return;
+        constexpr int M = 256;
+        typename TailMainloop::Params args{params.mainloop.ptr_A, params.mainloop.dA,
+            params.mainloop.ptr_B, params.mainloop.dB,
+            params.mainloop.ptr_scale_A, params.mainloop.ptr_scale_B};
+        const auto coord = make_coord(m, n, _, 0);
+        TailMainloop tail(args, take<0, 3>(problem));
+        auto loads = tail.load_init(problem, coord, args, M, 0, 0, args.ptr_A, args.ptr_B);
+        auto gA = get<0>(loads);
+        const auto tail_residue = make_tuple(TM, BN, 0);
+        auto accum = make_fragment_like<typename Output::ElementCompute>(
+            partition_fragment_C(mma, take<0, 2>(TailShape{})));
+        clear(accum);
+        tail(accum, loads, accum, make_coord_iterator(shape<2>(gA)), size<2>(gA),
+             tail_residue, int(threadIdx.x), smem, true);
+
+        typename TailOutput::Params output{params.epilogue.ptr_C, params.epilogue.dC,
+            params.epilogue.ptr_D, params.epilogue.dD,
+            params.epilogue.positions, params.epilogue.angles,
+            params.epilogue.ptr_index};
+        TailOutput store(output, *reinterpret_cast<typename TailOutput::SharedStorage*>(smem));
+        store(problem, TailShape{}, coord, accum, mma, tail_residue, int(threadIdx.x), smem);
+    }
+#else
     CUTLASS_DEVICE void operator()(Params const& params, char* smem) {
         static_assert(BM == 256 && BN == 256 && BK == 128,
                       "Q_B tail splitting requires the measured canonical geometry");
@@ -225,6 +331,7 @@ public:
             tile += gridDim.x;
         } while (ShortTail && tile < end);
     }
+#endif
 };
 
 template<class ProblemShape, class Mainloop, class Output, class Scheduler>
