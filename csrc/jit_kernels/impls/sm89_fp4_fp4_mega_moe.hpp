@@ -329,12 +329,15 @@ static void sm89_fp4_fp4_mega_moe(
         ? device_runtime->get_prop()->multiProcessorCount
         : device_runtime->get_num_sms();
     // Split execution keeps its original workspace and launch budget.
-    const bool register_pipeline = phase == 0 && activation == GatedActivation::SwiGLU &&
-        use_fp4_register_pipeline(num_ranks, num_experts_per_rank, l1_weights.size(0), num_topk,
-                                  hidden, intermediate_hidden, num_tokens, full_sms);
+    const auto pipeline = phase == 0 && activation == GatedActivation::SwiGLU
+        ? select_flash_pipeline(num_experts_per_rank, l1_weights.size(0), num_topk,
+                                hidden, intermediate_hidden, num_tokens, full_sms)
+        : FlashPipeline::Default;
+    const bool register_pipeline = pipeline != FlashPipeline::Default;
     const auto config = register_pipeline
-        ? get_register_pipeline_config(num_ranks, num_experts_per_rank, hidden, intermediate_hidden,
-                                       expected_m, full_sms, l1_replicas.weights != nullptr)
+        ? get_register_pipeline_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
+                                       hidden, intermediate_hidden, expected_m, full_sms,
+                                       l1_replicas.weights != nullptr, pipeline)
         : get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                               hidden, intermediate_hidden, expected_m, full_sms);
     const auto& l1_config = config.l1;
@@ -374,7 +377,7 @@ static void sm89_fp4_fp4_mega_moe(
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
         l2_args.split_sync = l2_split_sync;
-        l2_args.register_pipeline = register_pipeline && Ranks == 32;
+        l2_args.register_pipeline = pipeline == FlashPipeline::ShortQueue && l2_config.warp_pipeline;
         l2_args.overlap_scatter = l2_config.overlap_scatter;
 
         if (phase == 4) {

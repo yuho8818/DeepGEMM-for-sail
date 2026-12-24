@@ -50,7 +50,12 @@ struct MegaMoEMxfp4Kernel {
     // Scale rows and payload rows must use the same permutation. With only
     // one remote peer, rotating its rows cannot spread traffic.
     static constexpr bool kStagger = kFlashL1 && kShortQueue && Ranks > 2;
-    static constexpr bool kPairedCopy = kFlashL1 && kShortQueue && BM >= 128 && BM % 64 == 0 &&
+    // Two halves require two ready flags and halve the number of distinct
+    // experts in flight. Reserve a pair per slot in the wave estimate.
+    // Large shared-memory tiles also use pairing for the narrow tail.
+    static constexpr bool kPairBudget = 2 * Groups + CopyBlocks <= NumSms ||
+        (!kRegisterActivation && BM == 256 && BK == 128);
+    static constexpr bool kPairedCopy = kFlashL1 && kShortQueue && kPairBudget && BM >= 128 && BM % 64 == 0 &&
         (BK == 64 || BK == 128) && CopyBlocks >= 2 && !DG_MEGAMOE_SPLIT_SYNC;
     static constexpr bool kPackRows = kFlashL1 && !kRegisterActivation && (BN == 128 || BN == 256);
     static constexpr bool kRotate = kFlashL1 && kShortQueue && BK == 128 && Stages == 3;

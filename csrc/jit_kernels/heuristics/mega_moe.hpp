@@ -352,14 +352,19 @@ static MegaMoEL1Config get_l1_config(
     return {gemm.tile, copy.num_blocks, copy.k_tiles_per_flag};
 }
 
+static bool use_flash_scatter_tile(int groups, int expected_m) {
+    return groups >= 24 &&
+        ((expected_m > 0 && expected_m <= 64) || (expected_m >= 96 && expected_m <= 160));
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
         shape_m, expected_m, n, k, num_experts_per_rank, num_sms, false, false,
         GemmType::MegaMoE, 256, 128));
     // W4A4 L2 uses packed K bytes. Keep the original plan for other layouts and Draft.
-    if (n == 5120 && k == 1152 && num_experts_per_rank >= 24 && config.block_n == 256 &&
-        ((expected_m > 0 && expected_m <= 64) || (expected_m >= 96 && expected_m <= 160))) {
+    if (n == 5120 && k == 1152 && config.block_n == 256 &&
+        use_flash_scatter_tile(num_experts_per_rank, expected_m)) {
         const auto t = expected_m <= 64 ? CopyTile{64, 256, 64, 32, 64, 4}
                                         : CopyTile{256, 256, 128, 64, 64, 3};
         const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
@@ -413,29 +418,35 @@ static constexpr int kMaxRegisterBlockM = 288;
 static constexpr int kMinRegisterRows = 32;
 static constexpr int kRegisterCopyBlocks = 4;
 
-static constexpr bool is_flash_prefill_ep(int ranks) {
-    return ranks == 4 || ranks == 8;
+enum class FlashPipeline { Default, ShortQueue, LongQueue };
+
+static FlashPipeline select_flash_pipeline(int groups, int masters, int topk, int hidden,
+                                            int intermediate, int tokens, int num_sms) {
+    if (num_sms <= kRegisterCopyBlocks || topk != 6 || hidden != 5120 || intermediate != 2304 ||
+        masters <= 0 || groups < masters || tokens <= 0 || tokens > 32768)
+        return FlashPipeline::Default;
+
+    // A short queue fits one worker per physical slot alongside the copy CTAs.
+    // Its compact scatter path assumes a single packed weight allocation.
+    const int64_t routes = int64_t(tokens) * topk;
+    const int64_t rows = routes / groups;
+    if (groups == masters && groups <= num_sms - kRegisterCopyBlocks && rows <= 2 * kMaxRegisterBlockM) {
+        // With independent producers, keep shared-memory row packing until
+        // there is enough work to fill half of the smallest register tile.
+        const bool paired = 2 * groups + kRegisterCopyBlocks <= num_sms;
+        const int min_rows = paired ? kMinRegisterRows : 2 * kMinRegisterRows;
+        return rows >= min_rows ? FlashPipeline::ShortQueue : FlashPipeline::Default;
+    }
+
+    // For longer queues, keep the original scale layout. Separate replicas
+    // count towards tile sizing, but do not increase the logical workload.
+    return routes >= 64 * masters ? FlashPipeline::LongQueue : FlashPipeline::Default;
 }
 
-static bool use_fp4_register_pipeline(int ranks, int groups, int masters, int topk,
-                                      int hidden, int intermediate, int tokens, int num_sms) {
-    if (num_sms <= kRegisterCopyBlocks || topk != 6 || hidden != 5120 || intermediate != 2304)
-        return false;
-    // Use logical experts for the workload threshold. Tile sizing uses the
-    // physical expert count, including separate replica slots.
-    if (is_flash_prefill_ep(ranks))
-        return masters * ranks == 384 && int64_t(tokens) * topk >= 64 * masters && tokens <= 32768;
-    if (groups != masters)
-        return false;
-    // EP32 can include redundant experts packed with the local weights.
-    const int64_t rows = int64_t(tokens) * topk / groups;
-    return ranks == 32 && rows >= kMinRegisterRows && rows <= 2 * kMaxRegisterBlockM;
-}
-
-static CopyTile select_register_tile(int rows, bool prefill) {
-    // For prefill, fit the narrowest tile into the same number of M
-    // blocks as BM288. Keep the one/two-block estimate for decode.
-    const int blocks = prefill ? ceil_div(rows, kMaxRegisterBlockM)
+static CopyTile select_register_tile(int rows, bool many_tiles) {
+    // With many independent tiles, keep the same number of M blocks as BM288.
+    // With fewer tiles, leave extra headroom for expert load imbalance.
+    const int blocks = many_tiles ? ceil_div(rows, kMaxRegisterBlockM)
         : (rows + 0.5 * std::sqrt(rows) <= kMaxRegisterBlockM ? 1 : 2);
     constexpr CopyTile candidates[] = {
         {128, 256,  64, 64, 64, 4},
@@ -443,8 +454,7 @@ static CopyTile select_register_tile(int rows, bool prefill) {
         {256, 256, 128, 64, 64, 3},
     };
     for (const auto& tile : candidates) {
-        // Reserve 1/8 of one prefill tile for variation in expert loads.
-        const int margin = prefill ? tile.bm / 8 : tile.wm / 2;
+        const int margin = many_tiles ? tile.bm / 8 : tile.wm / 2;
         if (rows + margin <= blocks * tile.bm)
             return tile;
     }
@@ -452,37 +462,54 @@ static CopyTile select_register_tile(int rows, bool prefill) {
 }
 
 static MegaMoEConfig get_register_pipeline_config(
-    int num_ranks, int num_experts_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool has_replicas) {
+    int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
+    int hidden, int intermediate_hidden, int expected_m, int num_sms, bool has_replicas,
+    FlashPipeline pipeline) {
     const int n = intermediate_hidden * 2, k = hidden / 2;
     // expected_expert_rows includes one extra row for the generic selector.
     const int rows = expected_m - 1;
-    const bool prefill = is_flash_prefill_ep(num_ranks);
-    const auto [bm, bn, bk, wm, wn, stages] = select_register_tile(rows, prefill);
+    const bool long_queue = pipeline == FlashPipeline::LongQueue;
+    // With many independent tiles, prefer the smaller M tile with 1/8
+    // headroom. Two extra producers must still fit beside the workers.
+    constexpr int extra_copy_blocks = 2;
+    const bool independent = !long_queue && 2 * num_experts_per_rank + kRegisterCopyBlocks > num_sms &&
+        num_experts_per_rank + kRegisterCopyBlocks + extra_copy_blocks <= num_sms;
+    const auto [bm, bn, bk, wm, wn, stages] = select_register_tile(rows, long_queue || independent);
     const int smem = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
         stages, bm, bn, wm, wn, bk, n, false, false)) - fp4_scale_padding(bm, stages);
     // With separate replicas, partial expert tiles are common. For the
     // three-fragment tile, publish each packed row once and leave one
     // more CTA for the direct compute waves.
-    const bool replica_prefill = prefill && has_replicas && wm == 48;
-    // At EP32, skip work only if the expected load fits in two of the
+    const bool replica_tile = long_queue && has_replicas && wm == 48;
+    // For short queues, skip work only if the expected load fits in two of the
     // three interleaved fragments. Publish one stripe per pipeline stage
     // so these shorter tiles can start before the whole row arrives.
-    const bool short_decode = num_ranks == 32 && wm == 48 && 3 * rows <= 2 * bm;
-    const int ktpf = replica_prefill ? k / bk
-                   : short_decode ? ceil_div(k, stages * 512) * (512 / bk)
-                                  : aligned_copy_ktpf(k, bk, 16);
-    const int copy_blocks = replica_prefill ? kRegisterCopyBlocks - 1 : kRegisterCopyBlocks;
+    const bool trim_rows = !long_queue && wm == 48 && 3 * rows <= 2 * bm;
+    const int ktpf = replica_tile ? k / bk
+                   : trim_rows ? ceil_div(k, stages * 512) * (512 / bk)
+                   : aligned_copy_ktpf(k, bk, 16);
+    // Extra producers only help when the small tile is more than half full.
+    int copy_blocks = kRegisterCopyBlocks;
+    if (replica_tile)
+        --copy_blocks;
+    else if (independent && bm == 128 && rows > bm / 2)
+        copy_blocks += extra_copy_blocks;
     const MegaMoEL1Config l1{{num_sms, bm, bn, bk, wm, wn, stages, smem},
-                             copy_blocks, ktpf, replica_prefill || short_decode};
+                             copy_blocks, ktpf, replica_tile || trim_rows};
     DG_HOST_ASSERT(smem <= deep_gemm_fp4_common::kPpuSmemCapacity &&
                    fused_tile_fits(l1, num_ranks, num_experts_per_rank));
 
+    // Activation and scatter have different occupancy limits. Keep the
+    // tuned prologue overlap when many slots have only a few rows each.
+    if (!long_queue && use_flash_scatter_tile(num_experts_per_rank, expected_m))
+        return {l1, get_l2_config(num_ranks * num_max_tokens_per_rank, expected_m,
+                                  hidden, intermediate_hidden / 2, num_experts_per_rank, num_sms)};
+
     constexpr int block_m = scatter_pipeline::kBlockM;
-    // Prefill overlaps writeback but keeps the default scale layout and M ordering.
-    const bool overlap_scatter = prefill || rows + 2 * std::sqrt(rows) <= 3 * block_m;
+    // The long queue overlaps writeback but keeps the default scale layout and M ordering.
+    const bool overlap_scatter = long_queue || rows + 2 * std::sqrt(rows) <= 3 * block_m;
     const auto l2 = make_warp_scatter_config(
-        {num_sms, block_m, 256, 128, 64, 64, 3, 0}, hidden, num_ranks == 32, overlap_scatter);
+        {num_sms, block_m, 256, 128, 64, 64, 3, 0}, hidden, !long_queue, overlap_scatter);
     return {l1, l2};
 }
 

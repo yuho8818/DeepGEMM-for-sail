@@ -1131,6 +1131,16 @@ def test_mega_moe(case, fast_math, mega_moe_group):
                   fast_math=fast_math)
 
 
+def test_mega_moe_flash_decode_tiles(mega_moe_group):
+    # Hold global verify rows constant across EP sizes. With 448 physical
+    # experts and Top-6 these batches average 27, 55 and 110 rows per slot.
+    flash = next(case for case in CASES if case.name == "deepseek_v41_flash")
+    case = replace(flash, experts=448, worlds=(4, 8, 16, 32, 64), routing="random",
+                   tokens=tuple(rows // dist.get_world_size() for rows in (2048, 4096, 8192)))
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=0, edge_cases=True, verbose=False)
+
+
 @pytest.mark.parametrize("linear_beta", [0.25, None], ids=["capped", "uncapped"])
 def test_mega_moe_situ_softcap(linear_beta, mega_moe_group):
     smoke = next(c for c in CASES if c.name == "smoke_situ")
