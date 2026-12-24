@@ -22,7 +22,6 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     TORCH_CHECK(device.index() == at::cuda::current_device(),
                 "v41f_wv_o_proj: operands must be on the current device");
     const auto m = x.first.size(0);
-    TORCH_CHECK(m <= std::numeric_limits<int>::max() / 8192, "v41f_wv_o_proj: too many tokens");
     const auto check_operand = [&device](const torch::Tensor& tensor, at::IntArrayRef shape,
                                          torch::ScalarType dtype, const char* name) {
         TORCH_CHECK(tensor.device() == device && tensor.scalar_type() == dtype && tensor.sizes() == shape &&
@@ -43,8 +42,11 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     TORCH_CHECK(get_ppu_arch() == AC_PPU0015 && device_runtime->get_prop()->cooperativeLaunch,
                 "v41f_wv_o_proj requires a PPU1.5 device with cooperative launch");
     const int cus = device_runtime->get_num_sms();
-    const auto plan = v41f_projection::select_plan(
-        static_cast<int>(m), cus, !get_env<int>("DG_V41F_WV_O_GENERAL", 0));
+    const bool tune = !get_env<int>("DG_V41F_WV_O_GENERAL", 0);
+    const int limit = tune && cus == 39 ? std::numeric_limits<int>::max()
+                                        : std::numeric_limits<int>::max() / 8192;
+    TORCH_CHECK(m <= limit, "v41f_wv_o_proj: too many tokens");
+    const auto plan = v41f_projection::select_plan(static_cast<int>(m), cus, tune);
     v41f_projection::run_projection(plan, static_cast<int>(m), cus, x, wv_weight, o_weight, y);
 }
 

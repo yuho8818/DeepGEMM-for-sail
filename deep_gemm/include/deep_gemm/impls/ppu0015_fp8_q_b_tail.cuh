@@ -263,7 +263,8 @@ public:
         Schedule mapping(main_params.scheduler);
         const uint32_t remaining = mapping.num_blocks % gridDim.x;
         const uint32_t split = (mapping.num_blocks - mapping.full_limit) * Factor;
-        constexpr uint32_t cols = 32768 / BN;
+        // The short row also owns all 16 plain BF16 indexer tiles.
+        constexpr uint32_t cols = (Output::kSplitIndex ? 36864 : 32768) / BN;
         const uint32_t end = split + cols;
         uint32_t tile = blockIdx.x;
         bool loaded = false;

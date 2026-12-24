@@ -48,7 +48,7 @@ public:
         }
 
         bool vector_rope() const {
-            return native_q8 && packet_store && !split_index &&
+            return native_q8 && packet_store && (!split_index || prefill_alignment) &&
                    reinterpret_cast<uintptr_t>(kernel_params.epilogue.angles) % 16 == 0;
         }
 
@@ -157,15 +157,20 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
               m, n, k, 1, num_sms, GemmType::Normal, 256,
               deep_gemm_int8::get_a8w8_lut_kind(torch::kFloat8_e4m3fn), &from_lut)
         : deep_gemm_int8::get_best_configs_ppu1v5(m, n, k, 1, num_sms, GemmType::Normal, 256);
-    const bool standalone_q8 = tuned && native_q8 && !split_index && num_sms == 39;
-    const bool full_q8 = standalone_q8 && m % 256 == 0;
+    // Combined prefill keeps the indexer in plain BF16. Only the main
+    // query uses vector RoPE and requires an aligned angle table.
+    const bool index_prefill = split_index && m >= 4096;
+    const bool rope_aligned = reinterpret_cast<uintptr_t>(angles) % 16 == 0;
+    const bool tuned_q8 = tuned && native_q8 && num_sms == 39 &&
+                          (!split_index || (index_prefill && rope_aligned));
+    const bool full_q8 = tuned_q8 && m % 256 == 0;
     // One masked S4 tile can reuse the M=256 tail prefetch without padding.
-    const bool aligned_q8 = !configs && standalone_q8 && reinterpret_cast<uintptr_t>(angles) % 16 == 0;
+    const bool aligned_q8 = !configs && tuned_q8 && rope_aligned;
     const bool partial_q8 = aligned_q8 && m > 128 && m < 256;
     // Leave at most 128 rows to the half-sized mainloop, so all 256-row
     // tiles in this specialization can use the unmasked epilogue.
     const bool short_tail = aligned_q8 && m > 512 && m % 256 != 0 && m % 256 <= 128;
-    const bool small_q8 = standalone_q8 && m > 48 && m < 128;
+    const bool small_q8 = tuned_q8 && m > 48 && m < 128;
     const bool mid_q8 = tuned && native_q8 && !full_q8 && !partial_q8 &&
                         m > 128 && m <= (split_index ? 256 : 384);
     bool packet = (tuned && m >= 192) || partial_q8;
@@ -236,7 +241,7 @@ inline void launch_fp8_q_b(const torch::Tensor& a, const torch::Tensor& as,
     // The full-tile scheduler excludes the last short Q8 tile. Key the JIT
     // by the guaranteed M grouping, so different lengths can reuse one kernel.
     int prefill_alignment = 0;
-    if (tuned && !configs && !split_index && num_sms == 39 && use_prefetch_next &&
+    if (tuned && !configs && (!split_index || index_prefill) && num_sms == 39 && use_prefetch_next &&
         m >= 2048 && (!native_q8 || aligned_q8)) {
         const int rows = short_tail ? m / bm : ceil_div(m, bm);
         prefill_alignment = rows % 2 == 0 ? 2 : 1;
