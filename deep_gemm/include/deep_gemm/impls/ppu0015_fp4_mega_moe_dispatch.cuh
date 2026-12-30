@@ -20,7 +20,7 @@ using mega_moe_common::CopyRankMetadataShared;
 
 // Put each expert's scales in GEMM order after metadata is ready.
 template <uint32_t NumRanks, uint32_t TopK,
-          uint32_t Hidden, uint32_t NumThreads, bool WholeK = false>
+          uint32_t Hidden, uint32_t NumThreads, bool WholeK = false, bool Stagger = false>
 __device__ __forceinline__ void reshape_sfa(
     const uint16_t* __restrict__ staging,
     const uint32_t* __restrict__ token_base,
@@ -30,7 +30,7 @@ __device__ __forceinline__ void reshape_sfa(
     uint16_t* __restrict__ local_sfa_buf,
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
-    uint32_t capacity,
+    uint32_t capacity, uint32_t rank,
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
@@ -99,8 +99,11 @@ __device__ __forceinline__ void reshape_sfa(
             // Groups split rows; warps within a group split scales.
             for (uint32_t row = row_begin + lane + row_group * kWarpThreads;
                  row < row_end; row += kWarpThreads * kRowGroups) {
+                uint32_t source_row = row;
+                if constexpr (Stagger)
+                    source_row = mega_moe_common::stagger_remote<NumRanks>(smem_rank_prefix, rank, row);
                 const auto source = mega_moe_common::load_route_source<NumRanks, TopK>(
-                    token_base, smem_rank_prefix, expert_local, row, capacity);
+                    token_base, smem_rank_prefix, expert_local, source_row, capacity);
                 if (partition_idx == 0 && vector_warp == 0)
                     src_info[compact_base_m + row] = source;
                 const uint32_t scale_row = source.rank_idx * capacity + source.token_idx;
@@ -115,7 +118,7 @@ __device__ __forceinline__ void reshape_sfa(
     });
 }
 
-template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads>
+template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, bool Stagger = false>
 __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
     char* smem_buf, uint32_t generation, uint32_t capacity) {
@@ -155,10 +158,10 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = entry.w;
                     const uint32_t row_begin = (work - entry.z) * BlockM;
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true, Stagger>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, row_begin, BlockM);
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, sched.sym_buffer.rank_idx, row_begin, BlockM);
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -180,10 +183,10 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     const uint32_t expert_local = work / kSfaPartitions;
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = __ldbl(sched.expert_base + expert_local);
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, false, Stagger>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
-                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity);
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity, sched.sym_buffer.rank_idx);
 
                     __ppu_threadfence_uncache();
                     __syncthreads();

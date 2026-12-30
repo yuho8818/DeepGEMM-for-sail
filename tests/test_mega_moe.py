@@ -98,7 +98,7 @@ CASES = (
     MegaMoECase("deepseek_v4_pro", 7168, 3072, 384, 6, 8192, tokens=MODEL_TOKENS, clamp=10.0, worlds=(8,)),
     MegaMoECase("deepseek_v4_flash", 4096, 2048, 256, 6, 4096, tokens=MODEL_TOKENS, clamp=10.0, worlds=(4,)),
     MegaMoECase("deepseek_v41_flash", 5120, 2304, 384, 6, 4096,
-                tokens=MODEL_TOKENS, clamp=10.0, worlds=(8, 16)),
+                tokens=MODEL_TOKENS, clamp=10.0, worlds=(4, 8, 16, 32)),
     # Reproduce EP64 local expert counts on eight devices. G7 crosses the
     # BM128 window; G3 must stay on the default dispatch even at high M.
     MegaMoECase("flash_verify_7_local", 5120, 2304, 56, 6, 1024,
@@ -1174,7 +1174,17 @@ def test_mega_moe_fp4_scale_layout(case, mega_moe_group):
                   reference_tokens=0, verbose=False)
 
 
-@pytest.mark.parametrize("topk", [6, 4], ids=["small_batch", "fallback"])
+def test_mega_moe_flash_decode_tiles(mega_moe_group):
+    # Hold global verify rows constant across EP sizes. With 448 physical
+    # experts and Top-6 these batches average 27, 55 and 110 rows per slot.
+    flash = next(case for case in CASES if case.name == "deepseek_v41_flash")
+    case = replace(flash, experts=448, worlds=(4, 8, 16, 32), routing="random",
+                   tokens=tuple(rows // dist.get_world_size() for rows in (2048, 4096, 8192)))
+    case.require_world()
+    _run_mega_moe(case, mega_moe_group, reference_tokens=0, edge_cases=True, verbose=False)
+
+
+@pytest.mark.parametrize("topk", [6, 4], ids=["sliced", "fallback"])
 def test_mega_moe_ep8_l2_scatter(topk, mega_moe_group):
     # 52 expert slots per rank. Include partial tiles and vary weights between
     # graph replays to exercise the per-slice publication protocol.
