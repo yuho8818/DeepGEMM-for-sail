@@ -15,6 +15,7 @@
 #include <hggc.h>
 #include <hggc_bf16.h>
 
+#if !defined(DG_MEGAMOE_FP4_DECODE)
 namespace deep_gemm::scatter_pipeline {
 
 // In a sliced CTA four scatter warps feed the next slice while four reduce
@@ -25,6 +26,7 @@ inline constexpr int kSliceReaders = kCtaThreads - kSliceWriters;
 
 }  // namespace deep_gemm::scatter_pipeline
 
+#endif
 // Linear2 output: scatter expert results, then reduce TopK contributions after rank synchronization.
 namespace deep_gemm::epilogue {
 
@@ -84,8 +86,12 @@ template <
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
     int kScatterWaitKiB = 0, unsigned kPanelMask = 0, int kSlabStrideBytes = 0,
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    bool kEarlyRoute = false, int kScatterTopK = 0, bool kDeferScatterStores = false>
+#else
     bool kEarlyRoute = false, int kScatterTopK = 0, bool kDeferScatterStores = false,
     int kPipelineSlots_ = 3>
+#endif
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -99,7 +105,11 @@ public:
     using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
     static constexpr int kWorldSize_ = kWorldSize;
     static constexpr bool kWarpPipeline = kWarpPipeline_;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    static constexpr int kPipelineSlots = 3;
+#else
     static constexpr int kPipelineSlots = kPipelineSlots_;
+#endif
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
     static_assert(!kWarpPipeline ||
@@ -223,6 +233,15 @@ public:
         sync_slab();
     }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    template <class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
+    CUTLASS_DEVICE void produce(
+            BlockShape block_shape_mnk, uint32_t m_coord,
+            cute::Tensor<FrgEngine, FrgLayout> const& accumulators,
+            TiledMma tiled_mma, int thread_idx, char* smem,
+            uint32_t valid_rows, uint32_t& sequence) {
+        static_assert(kWarpPipeline);
+#else
     template <bool Sliced = false, int First = 0, int Last = -1, class BlockShape, class FrgEngine, class FrgLayout, class TiledMma>
     CUTLASS_DEVICE void produce(
             BlockShape block_shape_mnk, uint32_t m_coord,
@@ -231,6 +250,7 @@ public:
             uint32_t valid_rows, uint32_t& sequence) {
         static_assert(kWarpPipeline);
         constexpr int kWriters = Sliced ? scatter_pipeline::kSliceWriters : scatter_pipeline::kCtaThreads;
+#endif
         using namespace cute;
 
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
@@ -251,10 +271,15 @@ public:
         constexpr int kSmemM = size<0>(shared_accumulator);
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        CUTLASS_PRAGMA_UNROLL
+        for (int step_m = 0; step_m < size<2>(divided_identity); ++step_m) {
+#else
         constexpr int end = Last == -1 ? int(size<2>(divided_identity)) : Last;
         static_assert(0 <= First && First < end && end <= size<2>(divided_identity));
         CUTLASS_PRAGMA_UNROLL
         for (int step_m = First; step_m < end; ++step_m) {
+#endif
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
             if (subtile_m_begin >= valid_rows) {
                 break;
@@ -263,7 +288,11 @@ public:
             CUTLASS_PRAGMA_UNROLL
             for (int step_n = 0; step_n < size<3>(divided_identity); ++step_n) {
                 const int smem_stage = sequence % kPipelineSlots;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                __ppu_barrier_sync(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads);
+#else
                 __ppu_barrier_sync(kFreeBarrier + smem_stage, kWriters);
+#endif
                 Tensor shared_accumulator_stage = make_tensor(
                     make_smem_ptr(storage.accumulator.data() +
                                   smem_stage * kSmemStageElements),
@@ -272,6 +301,15 @@ public:
                     thread_r2s.partition_D(shared_accumulator_stage);
 
                 stage_subtile(register_accumulator, shared_r2s, step_m, step_n);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                __ppu_barrier_arrive(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
+                ++sequence;
+            }
+        }
+    }
+
+    template <class ProblemShape, class BlockShape, class BlockCoord>
+#else
                 if constexpr (Sliced) asm volatile("" ::: "memory");
                 __ppu_barrier_arrive(kReadyBarrier + smem_stage, kWriters, 0);
                 ++sequence;
@@ -280,6 +318,7 @@ public:
     }
 
     template <bool Sliced = false, class ProblemShape, class BlockShape, class BlockCoord>
+#endif
     CUTLASS_DEVICE void consume(ProblemShape problem_shape_mnkl,
             BlockShape block_shape_mnk, BlockCoord block_coord_mnkl,
             int thread_idx, char* smem, uint32_t offset_m,
@@ -287,7 +326,9 @@ public:
             uint32_t& sequence) {
         using namespace cute;
         static_assert(kWarpPipeline);
+#if !defined(DG_MEGAMOE_FP4_DECODE)
         constexpr int kWriters = Sliced ? scatter_pipeline::kSliceWriters : scatter_pipeline::kCtaThreads;
+#endif
         constexpr int kSmemM = size<0>(SmemLayout{});
         constexpr int kSmemN = size<1>(SmemLayout{});
         const auto N = get<1>(problem_shape_mnkl);
@@ -295,6 +336,7 @@ public:
         const uint32_t tile_row = m_coord * get<0>(block_shape_mnk);
         const uint32_t valid_rows = get<0>(problem_shape_mnkl);
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
+#if !defined(DG_MEGAMOE_FP4_DECODE)
         const uint32_t lane = thread_idx % 32, warp = thread_idx / 32;
         uint32_t owner = 0, slot = 0;
         if constexpr (Sliced) {
@@ -317,6 +359,7 @@ public:
             }
             asm volatile("" ::: "memory");
         }
+#endif
         CUTLASS_PRAGMA_UNROLL
         for (int step_m = 0; step_m < get<0>(BlockShape{}) / kSmemM; ++step_m) {
             const uint32_t subtile_m_begin = tile_row + step_m * kSmemM;
@@ -324,6 +367,18 @@ public:
             CUTLASS_PRAGMA_UNROLL
             for (int step_n = 0; step_n < get<1>(BlockShape{}) / kSmemN; ++step_n) {
                 const int smem_stage = sequence % kPipelineSlots;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                __ppu_barrier_sync(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads);
+                Tensor shared_accumulator_stage = make_tensor(
+                    make_smem_ptr(storage.accumulator.data() +
+                        smem_stage * cosize_v<SmemLayout>), SmemLayout{});
+                const uint32_t n_base = n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
+                scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
+                    offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
+                // Free releases only local shared reuse. The final system fence
+                // and owner notification still publish remote data to reduce.
+                __ppu_barrier_arrive(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads, 0);
+#else
                 __ppu_barrier_sync(kReadyBarrier + smem_stage, kWriters);
                 if constexpr (Sliced) asm volatile("" ::: "memory");
                 Tensor shared_accumulator_stage = make_tensor(
@@ -368,6 +423,7 @@ public:
                         offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
                     __ppu_barrier_arrive(kFreeBarrier + smem_stage, kWriters, 0);
                 }
+#endif
                 ++sequence;
             }
         }
@@ -418,6 +474,25 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>();
+#if defined(DG_MEGAMOE_FP4_DECODE)
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Each lane already owns the route for one row. Resolve its full
+        // destination once, then broadcast it when that row is scattered.
+        constexpr bool tagged = kEarlyRoute && !kWideScatterOffset && kSmemN == kTokenPanelCols;
+#else
+        constexpr bool tagged = false;
+#endif
+        uint64_t address = 0;
+        if constexpr (tagged) {
+            const uint32_t slot = route.topk_idx * params_.token_capacity + route.token_idx;
+            const uint32_t index = scatter_offset<kScatterTopK, kPanelMask>(
+                route.token_idx, slot, n_base, params_.token_capacity, N);
+            // Both local and remote bases are aligned. Carry the store kind in bit 0.
+            address = reinterpret_cast<uint64_t>(scatter_buffer.map(local_base, route.rank_idx) + index)
+                    | (route.rank_idx != scatter_buffer.rank_idx);
+        }
+        uint64_t pointers[kRowsPerSubtile];
+#endif
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {
@@ -425,7 +500,15 @@ private:
             // Compact metadata has no padding after the last expert.
             // Mask the load itself, not only the later scatter store.
             metadata[i] = {};
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            if constexpr (tagged) {
+                const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(address), first_lane + i);
+                const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(address >> 32), first_lane + i);
+                pointers[i] = (uint64_t(hi) << 32) | lo;
+            } else if constexpr (kEarlyRoute) {
+#else
             if constexpr (kEarlyRoute) {
+#endif
                 const int lane = first_lane + i;
                 metadata[i].rank_idx = __shfl_sync(0xffffffffu, route.rank_idx, lane);
                 metadata[i].token_idx = __shfl_sync(0xffffffffu, route.token_idx, lane);
@@ -449,6 +532,39 @@ private:
                 const uint32_t expert_row = subtile_m_begin + row;
                 const uint32_t destination_rank = token_info.rank_idx;
                 if (row < kSmemM && expert_row < valid_rows) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                    __ppu_bfloat16* destination;
+                    bool local;
+                    if constexpr (tagged) {
+                        destination = reinterpret_cast<__ppu_bfloat16*>(pointers[i] & ~uint64_t(1));
+                        local = !(pointers[i] & 1);
+                    } else {
+                        destination = scatter_buffer.map(local_base, destination_rank);
+                        local = destination_rank == scatter_buffer.rank_idx;
+                        using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
+                        const Offset slot_token =
+                            Offset(token_info.topk_idx) * params_.token_capacity + token_info.token_idx;
+                        destination += scatter_offset<kScatterTopK, kPanelMask>(
+                            token_info.token_idx, slot_token, n_base, params_.token_capacity, N);
+                    }
+
+                    const auto* source = &shared_accumulator_stage(row, column);
+                    if constexpr (kVector == 8) {
+                        const auto packed = *reinterpret_cast<const uint4*>(source);
+                        if (local)
+                            __ppu_global_stbl_bulk_b32x4(destination, packed);
+                        else
+                            __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
+                    } else {
+                        const auto packed = *reinterpret_cast<const uint2*>(source);
+                        if (local)
+                            __ppu_global_stbl_bulk_b32x2(destination, packed);
+                        else
+                            __ppu_remote_store_bulk_volatile_b32x2(destination, packed);
+                    }
+                    if constexpr (kScatterWaitKiB > 0)
+                        pending_remote |= !local;
+#else
                     __ppu_bfloat16* destination = scatter_buffer.map(
                         local_base, destination_rank);
                     using Offset = std::conditional_t<kWideScatterOffset, uint64_t, uint32_t>;
@@ -473,6 +589,7 @@ private:
                     }
                     if constexpr (kScatterWaitKiB > 0)
                         pending_remote |= destination_rank != scatter_buffer.rank_idx;
+#endif
                 }
             }
             if constexpr (kScatterWaitKiB > 0) {
@@ -541,6 +658,30 @@ struct MegaMoEReduce {
             int4 inputs[kTopK];
             // The fused GEMM grid has fewer resident warps. Overlap TopK
             // reads before consuming them, preserving the original sum order.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            if constexpr (!kCheckInvalid && !kPaired128) {
+                // For a fixed token and column the permutation is constant across slots.
+                constexpr int slot_cols = kPanelMask ? (kPanelMask + 1) * epilogue::kTokenPanelCols : kHidden;
+                const int64_t stride = int64_t(capacity) * slot_cols;
+                const auto* first = input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                    token, int64_t(token), column, capacity, kHidden);
+                #pragma unroll
+                for (int index = 0; index < kTopK; ++index)
+                    inputs[index] = moe_reduce_load<false>(first + index * stride, true);
+            } else
+#endif
+            {
+                #pragma unroll
+                for (int index = 0; index < kTopK; ++index) {
+                    if constexpr (kCheckInvalid) {
+                        if (slots[index] < 0) continue;
+                    }
+                    inputs[index] = moe_reduce_load<kPaired128>(
+                        input + epilogue::scatter_offset<kTopK, kPanelMask>(
+                            token, slots[index], column, capacity, kHidden), wide_slots[index]);
+                }
+#else
             #pragma unroll
             for (int index = 0; index < kTopK; ++index) {
                 if constexpr (kCheckInvalid) {
@@ -549,6 +690,7 @@ struct MegaMoEReduce {
                 inputs[index] = moe_reduce_load<kPaired128>(
                     input + epilogue::scatter_offset<kTopK, kPanelMask>(
                         token, slots[index], column, capacity, kHidden), wide_slots[index]);
+#endif
             }
             float accumulator[kVector] = {0.0f};
             #pragma unroll

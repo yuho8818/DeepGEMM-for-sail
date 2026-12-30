@@ -328,9 +328,12 @@ def fp4_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
+    verify_batch_size: int = 0,
 ) -> None:
     """Run W4A4 MegaMoE on the staged workspace inputs.
 
+    verify_batch_size is the common target-verify graph tier on every EP rank.
+    Leave it zero for eager, ordinary decode, prefill and draft calls.
     y must be contiguous BF16 [num_tokens, hidden] on the buffer device.
     Unused output rows have invalid routes and produce zeros.
     activation supports 'swiglu', 'swiglu_step', 'situ' and 'swiglu_oai'.
@@ -375,7 +378,7 @@ def fp4_fp4_mega_moe(
         tuple(recipe), activation, activation_clamp, fast_math,
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
-        sym_buffer.staging_config)
+        sym_buffer.staging_config, verify_batch_size)
 
 
 def int8_int8_mega_moe(

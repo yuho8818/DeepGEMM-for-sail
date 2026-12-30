@@ -336,7 +336,7 @@ static void fp4_fp4_mega_moe(
     const std::optional<float>& activation_alpha_opt,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l1_weights_replicas,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& l2_weights_replicas,
-    const std::array<int, 3>& staging_config) {
+    const std::array<int, 3>& staging_config, int verify_batch_size) {
     const auto [l1_weights, l1_weights_sf] = l1_weights_tuple;
     const auto [l2_weights, l2_weights_sf] = l2_weights_tuple;
 
@@ -448,7 +448,7 @@ static void fp4_fp4_mega_moe(
         sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
-        situ_beta, situ_linear_beta, activation_alpha, fast_math);
+        situ_beta, situ_linear_beta, activation_alpha, fast_math, verify_batch_size);
 }
 
 static void check_device() {

@@ -20,7 +20,11 @@ using mega_moe_common::CopyRankMetadataShared;
 
 // Put each expert's scales in GEMM order after metadata is ready.
 template <uint32_t NumRanks, uint32_t TopK,
+#if defined(DG_MEGAMOE_FP4_DECODE)
+          uint32_t Hidden, uint32_t NumThreads, bool WholeK = false>
+#else
           uint32_t Hidden, uint32_t NumThreads, bool WholeK = false, bool Stagger = false>
+#endif
 __device__ __forceinline__ void reshape_sfa(
     const uint16_t* __restrict__ staging,
     const uint32_t* __restrict__ token_base,
@@ -30,7 +34,11 @@ __device__ __forceinline__ void reshape_sfa(
     uint16_t* __restrict__ local_sfa_buf,
     uint32_t* smem_rank_prefix,
     layout::TokenSrcMetadata* __restrict__ src_info,
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    uint32_t capacity, const volatile uint32_t* ready, uint32_t generation,
+#else
     uint32_t capacity, uint32_t rank,
+#endif
     uint32_t row_begin = 0,
     uint32_t row_count = 0xffffffffu)
 {
@@ -43,6 +51,11 @@ __device__ __forceinline__ void reshape_sfa(
     if (threadIdx.x < NumRanks)
         smem_rank_prefix[threadIdx.x] = __ldbl(
             expert_rank_prefix + expert_local * NumRanks + threadIdx.x);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    // Wait alongside the prefix loads, before any warp reads a token slot.
+    if constexpr (!DG_MEGAMOE_SPLIT_SYNC)
+        if (threadIdx.x == NumThreads - 1) comm::wait_expert_metadata(ready, generation);
+#endif
     __syncthreads();
 
     uint32_t compact_base_m = smem_rank_prefix[NumRanks];
@@ -99,11 +112,16 @@ __device__ __forceinline__ void reshape_sfa(
             // Groups split rows; warps within a group split scales.
             for (uint32_t row = row_begin + lane + row_group * kWarpThreads;
                  row < row_end; row += kWarpThreads * kRowGroups) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                const auto source = mega_moe_common::load_route_source<NumRanks, TopK>(
+                    token_base, smem_rank_prefix, expert_local, row, capacity);
+#else
                 uint32_t source_row = row;
                 if constexpr (Stagger)
                     source_row = mega_moe_common::stagger_remote<NumRanks>(smem_rank_prefix, rank, row);
                 const auto source = mega_moe_common::load_route_source<NumRanks, TopK>(
                     token_base, smem_rank_prefix, expert_local, source_row, capacity);
+#endif
                 if (partition_idx == 0 && vector_warp == 0)
                     src_info[compact_base_m + row] = source;
                 const uint32_t scale_row = source.rank_idx * capacity + source.token_idx;
@@ -118,7 +136,11 @@ __device__ __forceinline__ void reshape_sfa(
     });
 }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, uint32_t ShortRows, uint32_t MergeTile>
+#else
 template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, bool Stagger = false>
+#endif
 __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
     char* smem_buf, uint32_t generation, uint32_t capacity) {
@@ -140,6 +162,33 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const auto* token_topk = sched.dispatch_token_topk + (generation & 1u) * (sched.staging.tokens / sizeof(uint32_t));
 
     if (!DG_MEGAMOE_SPLIT_SYNC && blockIdx.x == 0) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        prepare_stage1_metadata<TileScheduler, NumThreads, true, ShortRows, MergeTile>(
+            sched, signals, buffers, smem_buf, generation, capacity,
+            gridDim.x - TileScheduler::kNumCopyBlocks);
+    } else {
+        if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+            // Both the layout and the final route notification carry this generation.
+            if (threadIdx.x == 0)
+                while ((tix::ld_ready_flag_uncached(ready) & ~kPreprocessMetadataReadyBit) != generation) { }
+        }
+        if (blockIdx.x >= TileScheduler::kNumCopyBlocks) {
+            __syncthreads();
+            const uint32_t work_stride = gridDim.x - TileScheduler::kNumCopyBlocks;
+            if (__ldbl(sched.copy_grouped_layout + MegaMoEBlockTable::kShareRows) != 0) {
+                const uint32_t total_m_blocks = __ldbl(sched.copy_grouped_layout + MegaMoEBlockTable::kBlockCount);
+                for (uint32_t work = blockIdx.x - TileScheduler::kNumCopyBlocks;
+                     work < total_m_blocks; work += work_stride) {
+                    const int4 entry = __ldbl(reinterpret_cast<const int4*>(sched.copy_grouped_layout + MegaMoEBlockTable::kHeaderWords) + work);
+                    if (threadIdx.x == 0)
+                        smem[kNumRanks] = entry.w;
+                    const uint32_t row_begin = (work - entry.z) * BlockM;
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, true>(
+                        buffers.staging_scales[1].data<uint16_t>(signals),
+                        token_topk, sched.expert_rank_prefix,
+                        entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        ready, generation, row_begin, BlockM);
+#else
         prepare_stage1_metadata<TileScheduler, NumThreads>(
             sched, signals, buffers, smem_buf, generation, capacity,
             gridDim.x - TileScheduler::kNumCopyBlocks);
@@ -162,6 +211,7 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
                         entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, capacity, sched.sym_buffer.rank_idx, row_begin, BlockM);
+#endif
                     __ppu_threadfence_uncache();
                     __syncthreads();
                     if (threadIdx.x == 0) {
@@ -183,10 +233,18 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
                     const uint32_t expert_local = work / kSfaPartitions;
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = __ldbl(sched.expert_base + expert_local);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads>(
+                        buffers.staging_scales[1].data<uint16_t>(signals),
+                        token_topk, sched.expert_rank_prefix,
+                        expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity,
+                        ready, generation);
+#else
                     reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kHidden, NumThreads, false, Stagger>(
                         buffers.staging_scales[1].data<uint16_t>(signals),
                         token_topk, sched.expert_rank_prefix,
                         expert_local, work % kSfaPartitions, sched.local_sfa_buf, smem, sched.src_info, capacity, sched.sym_buffer.rank_idx);
+#endif
 
                     __ppu_threadfence_uncache();
                     __syncthreads();

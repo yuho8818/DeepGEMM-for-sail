@@ -33,7 +33,11 @@ struct IndexedMegaMoEBlocks {
     template <class State>
     CUTLASS_DEVICE bool get_block(uint32_t block, State&, uint4& entry) const {
         if (block >= num_m_blocks) return false;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        entry = reinterpret_cast<const uint4*>(layout + MegaMoEBlockTable::kHeaderWords)[block];
+#else
         entry = (reinterpret_cast<const uint4*>(layout) + 1)[block];
+#endif
         return true;
     }
 #endif
@@ -191,7 +195,11 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
           uint32_t kNumTopK_ = 1,
+#if defined(DG_MEGAMOE_FP4_DECODE)
+          uint32_t kGroupSpan = 2>
+#else
           uint32_t kGroupSpan = 2, bool kDirectGemm1Waves = false, bool kBalanceScatterTail = false>
+#endif
 struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
@@ -248,7 +256,11 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
         num_aligned_m_blocks = math::ceil_div(params_.shape_m, BLOCK_M);
         if constexpr (kIsFusedDispatch) {
             // Reuse the block-granular metadata already produced for copy CTAs.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            num_aligned_m_blocks = params_.copy_grouped_layout[MegaMoEBlockTable::kBlockCount];
+#else
             num_aligned_m_blocks = params_.copy_grouped_layout[0];
+#endif
             num_blocks = num_aligned_m_blocks * kNumNBlocks;
         }
     }
@@ -260,6 +272,40 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
             num_m_blocks, block_idx, m_block_idx, n_block_idx);
     }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    template <uint32_t Columns = kNumNBlocks>
+    CUTLASS_DEVICE bool select_fused_work(uint32_t work, uint32_t& m, uint32_t& n) {
+        IndexedMegaMoEBlocks metadata{params.copy_grouped_layout, num_aligned_m_blocks};
+        return select_work<BLOCK_M, Columns>(work, m, n, metadata);
+    }
+
+    CUTLASS_DEVICE uint32_t claim_work(uint32_t* ticket_storage) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // The metadata producer reserved the first ticket of each compute CTA.
+        if (current_iter++ == 0 && blockIdx.x >= kNumCopyBlocks)
+            return blockIdx.x - kNumCopyBlocks;
+        // Decode joins every warp before publishing each completed up tile.
+        // Keep its ticket outside the MMA scratch so only queue publication needs a barrier.
+        __shared__ uint32_t decode_ticket;
+        ticket_storage = &decode_ticket;
+#else
+        // Finish the previous tile before reusing GEMM shared storage for a ticket.
+        __syncthreads();
+#endif
+        const MegaMoEWorkQueue queue{
+            reinterpret_cast<uint32_t*>(params.copy_grouped_layout + MegaMoEBlockTable::kUpQueue), ticket_storage};
+        queue.prime(threadIdx.x);
+        const auto index = *reinterpret_cast<volatile uint32_t*>(ticket_storage);
+#if !defined(DG_MEGAMOE_FP4_DECODE)
+        __syncthreads();
+#endif
+        return index;
+    }
+
+    CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx) {
+        const uint32_t index = current_iter++ * gridDim.x + blockIdx.x;
+        return fetch_scatter_work<kGroupSpan>(*this, index, m_block_idx, n_block_idx);
+#else
     CUTLASS_DEVICE bool fetch_next_work(uint32_t& m_block_idx, uint32_t& n_block_idx,
                                         uint32_t* ticket_storage = nullptr) {
         uint32_t next_block_idx;
@@ -299,6 +345,7 @@ struct PPU0015_MegaMoEScheduler : MegaMoEGemm1Scheduler {
                 *this, next_block_idx, m_block_idx, n_block_idx);
         }
         return true;
+#endif
     }
 
     __device__ __forceinline__ int32_t curr_problem_m() const { return curr_group_m; }

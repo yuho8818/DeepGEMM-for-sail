@@ -46,7 +46,12 @@ struct Stage1RouteLayout {
 };
 
 // The owner builds rank prefixes and expert layouts for copy and compute.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+template <class Scheduler, uint32_t NumThreads, bool PublishLayout = false,
+          uint32_t ShortRows = 0, uint32_t MergeTile = 0>
+#else
 template <class Scheduler, uint32_t NumThreads>
+#endif
 __device__ __forceinline__ void prepare_stage1_metadata(
     const typename Scheduler::Arguments& sched, layout::MegaMoESignals* signals,
     const typename Stage1RouteLayout<Scheduler>::Buffers& buffers,
@@ -153,6 +158,26 @@ __device__ __forceinline__ void prepare_stage1_metadata(
             block_prefix += __shfl_sync(0xffffffff, block_scan, 31);
             row_prefix += __shfl_sync(0xffffffff, row_scan, 31);
         }
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Header word 3 holds either the unmerged M-block count or the all-short flag.
+        if constexpr (MergeTile > 0) {
+            static_assert(!ShortRows && NumLocalExperts <= 32 && PublishLayout && ReshapeSfa);
+            // Empty experts have no tickets. Count the trailing nonempty experts
+            // that fit one merged tile, then publish the unmerged block count.
+            const bool stop = max_rows && (max_rows <= BlockM || max_rows > MergeTile);
+            const uint32_t suffix_lanes = __clz(__ballot_sync(0xffffffffu, stop));
+            const uint32_t count = __popc(__ballot_sync(0xffffffffu, max_rows && 31 - lane < suffix_lanes));
+            constexpr uint32_t tiles = Scheduler::SHAPE_N / Scheduler::BLOCK_N;
+            constexpr uint32_t saved = 2 * tiles - Scheduler::SHAPE_N / MergeTile;
+            const uint32_t jobs = block_prefix * tiles;
+            const bool use = jobs > gridDim.x && count * saved > (jobs - 1) % gridDim.x;
+            if (!lane) copy_grouped_layout[MegaMoEBlockTable::kTailPlan] = use ? block_prefix - count * 2 : block_prefix;
+        } else if constexpr (ShortRows > 0) {
+            static_assert(ReshapeSfa && PublishLayout && NumLocalExperts <= 32);
+            const uint32_t tall = __ballot_sync(0xffffffffu, max_rows > ShortRows);
+            if (!lane) copy_grouped_layout[MegaMoEBlockTable::kTailPlan] = !tall;
+        }
+#endif
         const bool multiple_m_blocks = block_prefix > NumLocalExperts;
         if (ReshapeSfa && multiple_m_blocks) {
             #pragma unroll
@@ -160,11 +185,28 @@ __device__ __forceinline__ void prepare_stage1_metadata(
                 max_rows = max(max_rows, __shfl_down_sync(0xffffffffu, max_rows, delta));
         }
         if (lane == 0) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            // Split hot experts when a K partition exceeds twice the ideal work per CTA.
+            share_rows = ReshapeSfa && multiple_m_blocks &&
+                uint64_t(max_rows) * num_compute_ctas > uint64_t(2) * kSfaPartitions * row_prefix;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            // Whole-K row chunks skip empty experts. Use them when all scale
+            // vectors fit in one warp group and the shorter queue saves a wave.
+            if constexpr (ReshapeSfa && Stage1RouteLayout<Scheduler>::kVectors <= NumThreads / 32) {
+                if (block_prefix && num_compute_ctas)
+                    share_rows |= math::ceil_div(block_prefix, num_compute_ctas) <
+                                  math::ceil_div(NumLocalExperts * kSfaPartitions, num_compute_ctas);
+            }
+#endif
+            copy_grouped_layout[MegaMoEBlockTable::kBlockCount] = block_prefix;
+            if constexpr (ReshapeSfa) copy_grouped_layout[MegaMoEBlockTable::kShareRows] = share_rows;
+#else
             // Share rows only when a K partition exceeds twice the ideal work per CTA.
             share_rows = ReshapeSfa && multiple_m_blocks &&
                 uint64_t(max_rows) * num_compute_ctas > uint64_t(2) * kSfaPartitions * row_prefix;
             copy_grouped_layout[0] = block_prefix;
             if constexpr (ReshapeSfa) copy_grouped_layout[2] = share_rows;
+#endif
         }
     }
     __syncthreads();
@@ -182,6 +224,35 @@ __device__ __forceinline__ void prepare_stage1_metadata(
         expert_base[e] = entry.w;
         if (e + 1 == NumLocalExperts)
             expert_base[NumLocalExperts] = entry.w + entry.y;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb) {
+            reinterpret_cast<uint4*>(copy_grouped_layout + MegaMoEBlockTable::kHeaderWords)[entry.z + mb] = entry;
+#if defined(DG_MEGAMOE_FP4_DECODE)
+            *sched.decode_completion(entry.z + mb) = 0;
+#endif
+        }
+    }
+
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    if (threadIdx.x == 0) *sched.decode_queue() = 0;
+#endif
+    // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
+    if constexpr (ReshapeSfa) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        // Each compute CTA owns its first ticket. Copy CTAs join the remaining queue.
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = num_compute_ctas;
+#else
+        if (threadIdx.x == 0) copy_grouped_layout[MegaMoEBlockTable::kUpQueue] = 0;
+#endif
+    }
+    // Fused FP4 can start the queue and rank-prefix reads while the
+    // sources finish sending token slots and scales.
+    if constexpr (PublishLayout) {
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) __stbl(signals->preprocess_ready, generation);
+    }
+#else
         for (uint32_t mb = 0; mb < expert_m_blocks[e]; ++mb)
             reinterpret_cast<uint4*>(copy_grouped_layout + 4)[entry.z + mb] = entry;
     }
@@ -189,6 +260,7 @@ __device__ __forceinline__ void prepare_stage1_metadata(
     // FP4 compute CTAs consume a shared tile queue; INT8 traverses expert rows.
     if constexpr (ReshapeSfa)
         if (threadIdx.x == 0) copy_grouped_layout[1] = 0;
+#endif
     // Route slots and scales are ready only after all sources signal dispatch_arrivals.
     comm::rank_barrier<NumRanks>(arrival_slots, generation);
     __threadfence();
@@ -250,8 +322,22 @@ __device__ __forceinline__ void publish_routes_by_peer(
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t peer_ctas = route_ctas / Ranks;
     // Spread wide scale writes across all peer CTAs when multiple routes share a row.
+#if defined(DG_MEGAMOE_FP4_DECODE)
+#if DG_MEGAMOE_DECODE_GROUP_M > 1
+    // When a token normally visits most peers, send each peer a contiguous
+    // chunk of scales. One part per CTA-sized chunk also limits ID rescans.
+    constexpr bool dense_scales = TopK >= Ranks && Vectors <= RowLanes;
+#else
+    constexpr bool dense_scales = false;
+#endif
+    const uint32_t parts = dense_scales
+        ? max(1u, min(peer_ctas, math::ceil_div(n, Threads / Vectors)))
+        : max(1u, TopK > 1 && Vectors > RowLanes
+            ? peer_ctas : min(peer_ctas, math::ceil_div(n, Threads / RowLanes)));
+#else
     const uint32_t parts = max(1u, TopK > 1 && Vectors > RowLanes
         ? peer_ctas : min(peer_ctas, math::ceil_div(n, Threads / RowLanes)));
+#endif
     const uint32_t source = sched.sym_buffer.rank_idx, parity = generation & 1u;
     const typename RouteLayout::Buffers buffers(Ranks, Ranks * Groups, capacity, TopK, Hidden,
                                                Scheduler::SHAPE_N / 2, sched.staging);
@@ -271,12 +357,26 @@ __device__ __forceinline__ void publish_routes_by_peer(
         auto* dst_scales = sched.sym_buffer.map(buffers.staging_scales[1].template data<Vector>(base), peer)
                            + uint64_t(source * capacity) * Vectors;
         clear_route_counts<Threads>(histogram, expert_begin, expert_end);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        if constexpr (dense_scales) {
+            for (uint32_t offset = scale_row_begin * Vectors + threadIdx.x;
+                 offset < scale_row_end * Vectors; offset += Threads)
+                __stbl(dst_scales + offset, __ldbl(scales + offset));
+        }
+        for (uint32_t row = 0; row < n; row += Threads / RowLanes) {
+            const uint32_t token = row + threadIdx.x / RowLanes, route = token * TopK + lane;
+            const int id = token < n && lane < TopK ? normalize_expert_id(__ldg(ids + route), Ranks * Groups) : -1;
+            const uint32_t expert = id - peer * Groups;
+            const uint32_t selected = __ballot_sync(0xffffffffu, expert < Groups) & mask;
+            if (!dense_scales && token >= scale_row_begin && token < scale_row_end && selected) {
+#else
         for (uint32_t row = 0; row < n; row += Threads / RowLanes) {
             const uint32_t token = row + threadIdx.x / RowLanes, route = token * TopK + lane;
             const int id = token < n && lane < TopK ? normalize_expert_id(__ldg(ids + route), Ranks * Groups) : -1;
             const uint32_t expert = id - peer * Groups;
             const uint32_t selected = __ballot_sync(0xffffffffu, expert < Groups) & mask;
             if (token >= scale_row_begin && token < scale_row_end && selected) {
+#endif
                 for (uint32_t v = lane; v < Vectors; v += RowLanes) {
                     const uint64_t offset = uint64_t(token) * Vectors + v;
                     __stbl(dst_scales + offset, __ldbl(scales + offset));
@@ -301,8 +401,14 @@ __device__ __forceinline__ void publish_routes_by_peer(
     }
 }
 
+#if defined(DG_MEGAMOE_FP4_DECODE)
+// Token warps normally assign slots and send scales once per destination.
+// For short broadcasts the count CTA owns all writes to its peer.
+template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs, bool BroadcastScales>
+#else
 // A warp assigns one token's slots and pushes its scales once per destination.
 template <class Scheduler, uint32_t Threads, uint32_t MetadataCTAs>
+#endif
 __device__ __forceinline__ void publish_routes_by_token(
     const typename Scheduler::Arguments& sched, char* smem, uint32_t generation, uint32_t capacity) {
     constexpr uint32_t Ranks = Scheduler::kNumRanks, Groups = Scheduler::kNumGroups;
@@ -314,9 +420,15 @@ __device__ __forceinline__ void publish_routes_by_token(
     const uint32_t n = sched.num_source_tokens, worker = blockIdx.x - MetadataCTAs;
     const uint32_t route_ctas = gridDim.x - MetadataCTAs;
     const uint32_t token_budget = stage1_token_cta_budget(route_ctas, Ranks);
+#if defined(DG_MEGAMOE_FP4_DECODE)
+    const uint32_t workers = BroadcastScales ? 0u : min(token_budget, max(1u, math::ceil_div(n, Warps)));
+    // Avoid adding a second wave of counts work behind the token writers.
+    const uint32_t count_workers = BroadcastScales ? Ranks : route_ctas - token_budget;
+#else
     const uint32_t workers = min(token_budget, max(1u, math::ceil_div(n, Warps)));
     // Avoid adding a second wave of counts work behind the token writers.
     const uint32_t count_workers = route_ctas - token_budget;
+#endif
     const uint32_t participants = workers + count_workers;
     if (worker >= participants) return;
     const typename RouteLayout::Buffers buffers(Ranks, Ranks * Groups, capacity, TopK, Hidden,
@@ -333,6 +445,34 @@ __device__ __forceinline__ void publish_routes_by_token(
     auto* last = reinterpret_cast<uint32_t*>(smem);
     const uint32_t lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     if (worker >= workers) {
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        const uint32_t peer = (source + worker - workers) % Ranks;
+        auto* histogram = reinterpret_cast<uint32_t*>(smem);
+        clear_route_counts<Threads>(histogram, 0, Groups);
+        for (uint32_t route = threadIdx.x; route < n * TopK; route += Threads) {
+            const uint32_t expert = normalize_expert_id(__ldg(ids + route), Ranks * Groups) - peer * Groups;
+            if (expert < Groups) {
+                const uint32_t slot = atomicAdd(histogram + expert, 1u);
+                if (BroadcastScales && slot < capacity) {
+                    const uint64_t row = (uint64_t(expert) * Ranks + source) * capacity + slot;
+                    __stbl(sched.sym_buffer.map(tokens, peer) + row, route);
+                }
+            }
+        }
+        __syncthreads();
+        auto* dst = sched.sym_buffer.map(counts, peer) + source * Groups;
+        write_route_counts<Threads>(dst, histogram, 0, Groups, {capacity, generation});
+        if constexpr (BroadcastScales) {
+            auto* out = sched.sym_buffer.map(received, peer);
+            for (uint32_t v = threadIdx.x; v < n * Vectors; v += Threads)
+                __stbl(out + v, __ldbl(scales + v));
+            // No other CTA contributes to this peer, including for an empty source.
+            comm::fence_route_writes();
+            if (!threadIdx.x) __stbl(sched.sym_buffer.map(arrivals, peer) + source, generation);
+            __syncthreads();
+            return;
+        }
+#else
         // Spare CTAs count routes while the token warps write their rows.
         const uint32_t peer = (source + worker - workers) % Ranks;
         auto* histogram = reinterpret_cast<uint32_t*>(smem);
@@ -344,6 +484,7 @@ __device__ __forceinline__ void publish_routes_by_token(
         __syncthreads();
         auto* dst = sched.sym_buffer.map(counts, peer) + source * Groups;
         write_route_counts<Threads>(dst, histogram, 0, Groups, {capacity, generation});
+#endif
     } else {
         for (uint32_t t = worker * Warps + warp; t < n; t += workers * Warps) {
             const uint32_t route = t * TopK + lane;
@@ -411,7 +552,12 @@ __device__ __forceinline__ void publish_stage1_routes(
     if constexpr (Routes == Stage1RoutePolicy::PerPeer)
         publish_routes_by_peer<Scheduler, Threads, SharedBytes, MetadataCTAs>(sched, smem, generation, capacity);
     else
+#if defined(DG_MEGAMOE_FP4_DECODE)
+        publish_routes_by_token<Scheduler, Threads, MetadataCTAs, Routes == Stage1RoutePolicy::BroadcastScales>(
+            sched, smem, generation, capacity);
+#else
         publish_routes_by_token<Scheduler, Threads, MetadataCTAs>(sched, smem, generation, capacity);
+#endif
 }
 
 template <bool Int8, int Hidden, int Intermediate, int BlockM, int Groups, int Ranks,
