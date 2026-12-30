@@ -77,7 +77,7 @@ public:
         int tokens = 0, topk = 0;
         bool split_sync = false;
         bool register_quant = false;
-        bool register_pipeline = false, overlap_scatter = false;
+        bool register_pipeline = false, overlap_scatter = false, reduce_on_arrival = false;
     };
 
     static bool configure_register_quant(Args& a) {
@@ -141,9 +141,9 @@ public:
         const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
-        const auto extra_targs = fmt::format(", {}, {}, {}, {}, {}",
+        const auto extra_targs = fmt::format(", {}, {}, {}, {}, {}, {}",
             !kIsLinear1 && info.l2_overlap_prologue, kIsLinear1 ? 0 : info.l2_pipeline_slots,
-            a.register_pipeline, a.overlap_scatter, info.num_sms);
+            a.register_pipeline, a.overlap_scatter, info.num_sms, a.reduce_on_arrival);
         return fmt::format(R"(
 #define DG_MEGAMOE_OWNER_MODE {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
@@ -389,8 +389,8 @@ static void ppu0015_fp4_fp4_mega_moe(
                                 hidden, intermediate_hidden, num_tokens, full_sms,
                                 num_ranks, num_max_tokens_per_rank)
         : FlashPipeline::Default;
-    const bool register_pipeline = pipeline != FlashPipeline::Default;
-    const auto config = register_pipeline
+    const bool register_tiles = pipeline == FlashPipeline::ShortQueue || pipeline == FlashPipeline::LongQueue;
+    const auto config = register_tiles
         ? get_register_pipeline_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                                        hidden, intermediate_hidden, expected_m, full_sms,
                                        l1_replicas.weights != nullptr, pipeline)
@@ -398,7 +398,12 @@ static void ppu0015_fp4_fp4_mega_moe(
                               hidden, intermediate_hidden, expected_m, full_sms,
                               num_tokens, num_topk, activation);
     const auto& l1_config = config.l1;
-    MegaMoEL2Config l2_config = config.l2;
+    // Reuse the G1 pipeline on the regular BM64 tile without changing copy or scatter.
+    const bool register_pipeline = register_tiles ||
+        (pipeline == FlashPipeline::SmallTile && is_flash_small_tile(l1_config));
+    const bool scatter_only = pipeline == FlashPipeline::ScatterOnly;
+    MegaMoEL2Config l2_config = scatter_only
+        ? make_warp_scatter_config(full_sms, hidden, true, true) : config.l2;
     if (phase == 8) {
         // Phase state follows the host thread, not the current device.
         TORCH_CHECK(phase_cfg.l2_sms > 0 && phase_cfg.l2_sms <= full_sms,
@@ -433,7 +438,8 @@ static void ppu0015_fp4_fp4_mega_moe(
         l2_args.tokens = num_tokens;
         l2_args.topk = num_topk;
         l2_args.split_sync = l2_split_sync;
-        l2_args.register_pipeline = pipeline == FlashPipeline::ShortQueue && l2_config.warp_pipeline;
+        l2_args.register_pipeline = (pipeline == FlashPipeline::ShortQueue || scatter_only) && l2_config.warp_pipeline;
+        l2_args.reduce_on_arrival = scatter_only;
         l2_args.overlap_scatter = l2_config.overlap_scatter;
 
         if (phase == 4) {

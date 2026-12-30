@@ -150,6 +150,14 @@ struct CopyTile {
     int bm, bn, bk, wm, wn, stages;
 };
 
+static constexpr CopyTile kFlashSmallTile{64, 256, 64, 32, 64, 3};
+
+static bool is_flash_small_tile(const MegaMoEPhaseConfig& tile) {
+    const auto& t = kFlashSmallTile;
+    return tile.block_m == t.bm && tile.block_n == t.bn && tile.block_k == t.bk &&
+           tile.warp_m == t.wm && tile.warp_n == t.wn && tile.num_stages == t.stages;
+}
+
 static bool fused_tile_fits(const MegaMoEPhaseConfig& config, int num_ranks, int num_experts_per_rank) {
     return config.num_warps() >= 2 && config.block_n >= 64 &&
         expert_metadata_smem_bytes(num_experts_per_rank, num_ranks) <= config.smem_size;
@@ -172,7 +180,7 @@ static std::optional<CopyTile> select_copy_tile(
     // skewed routing while keeping uniform/random latency flat.
     if (n == 4608 && k == 2560 && num_experts_per_rank >= 16 &&
         base.block_m == 32 && base.block_n == 256 && base.block_k == 64)
-        return CopyTile{64, 256, 64, 32, 64, 3};
+        return kFlashSmallTile;
     return std::nullopt;
 }
 
@@ -181,7 +189,7 @@ static std::optional<CopyTile> select_l2_tile(
     // DeepSeek-V4.1-Flash L2 geometry (H5120 / I2304 -> packed n=5120, k=1152).
     if (n == 5120 && k == 1152 && num_experts_per_rank >= 16 &&
         base.block_m == 32 && base.block_n == 256 && base.block_k == 64)
-        return CopyTile{64, 256, 64, 32, 64, 3};
+        return kFlashSmallTile;
     return std::nullopt;
 }
 
@@ -443,8 +451,8 @@ static int fp4_scale_padding(int rows, int stages) {
 
 // Reserve the same BF16 ring as the warp scatter epilogue.
 static MegaMoEL2Config make_warp_scatter_config(
-    MegaMoEPhaseConfig tile, int n, bool compact_scales, bool overlap_scatter) {
-    tile.block_m = scatter_pipeline::kBlockM;
+    int num_sms, int n, bool compact_scales, bool overlap_scatter) {
+    MegaMoEPhaseConfig tile{num_sms, scatter_pipeline::kBlockM, 256, 128, 64, 64, 3, 0};
     tile.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
         tile.num_stages, tile.block_m, tile.block_n, tile.warp_m, tile.warp_n, tile.block_k, n, false, false));
     tile.smem_size += scatter_pipeline::num_slots(overlap_scatter) * scatter_pipeline::kRowsPerSlot *
@@ -458,8 +466,15 @@ static MegaMoEL2Config make_warp_scatter_config(
 static constexpr int kMaxRegisterBlockM = 288;
 static constexpr int kMinRegisterRows = 32;
 static constexpr int kRegisterCopyBlocks = 4;
+static constexpr CopyTile kSmallRegisterTile{128, 256, 64, 64, 64, 4};
 
-enum class FlashPipeline { Default, ShortQueue, LongQueue };
+enum class FlashPipeline { Default, SmallTile, ShortQueue, LongQueue, ScatterOnly };
+
+static double flash_routing_margin(int rows) {
+    return 0.5 * std::sqrt(rows);
+}
+
+static CopyTile select_register_tile(int rows, bool many_tiles);
 
 static FlashPipeline select_flash_pipeline(int groups, int masters, int topk, int hidden,
                                             int intermediate, int tokens, int num_sms,
@@ -473,16 +488,20 @@ static FlashPipeline select_flash_pipeline(int groups, int masters, int topk, in
     const bool packed = groups == masters;
     const bool two_tiles_fit = 2 * groups + kRegisterCopyBlocks <= num_sms;
 
-    // With more active experts than compute CTAs, small tiles already
-    // provide enough parallel work. Keep the regular scatter selection.
-    if (packed && groups > num_sms - kRegisterCopyBlocks && rows <= kSmallScatterBlockM)
+    const bool packed_transition = packed && !two_tiles_fit && num_ranks >= 4 && num_ranks < 32;
+    if (packed && groups > num_sms - kRegisterCopyBlocks && rows <= kSmallScatterBlockM) {
+        // Keep the regular tile selection. Only reuse the G1 pipeline on
+        // BM64 when routing leaves at least half a warp tile of useful rows.
+        if (packed_transition && use_flash_scatter_tile(groups, rows + 1) &&
+            rows - flash_routing_margin(rows) >= kFlashSmallTile.wm / 2)
+            return FlashPipeline::SmallTile;
         return FlashPipeline::Default;
+    }
 
     // Before the Flash scatter override shrinks the tile, check whether grouped
     // GEMM already wants a full warp-scatter tile. Keep the standard scale
     // layout for this transition, including packed redundant expert slots.
-    if (packed && !two_tiles_fit && num_ranks >= 4 && num_ranks < 32 &&
-        rows >= kMinRegisterRows && rows < 2 * kMinRegisterRows) {
+    if (packed_transition && rows >= kMinRegisterRows && rows < 2 * kMinRegisterRows) {
         const auto tile = select_l2_gemm_tile(num_ranks * capacity, rows + 1, hidden,
                                               intermediate / 2, groups, num_sms);
         if (tile.block_m == scatter_pipeline::kBlockM)
@@ -492,10 +511,23 @@ static FlashPipeline select_flash_pipeline(int groups, int masters, int topk, in
     // A short queue fits one worker per physical slot alongside the copy CTAs.
     if (packed && groups <= num_sms - kRegisterCopyBlocks && rows <= 2 * kMaxRegisterBlockM) {
         const int min_rows = two_tiles_fit ? kMinRegisterRows : 2 * kMinRegisterRows;
-        return rows >= min_rows ? FlashPipeline::ShortQueue : FlashPipeline::Default;
+        if (rows < min_rows)
+            return FlashPipeline::Default;
+
+        // When only a few experts may exceed four G2 blocks,
+        // reduce each token as soon as its sources are ready.
+        constexpr int boundary = 4 * scatter_pipeline::kBlockM;
+        if (two_tiles_fit && rows + flash_routing_margin(rows) <= boundary &&
+            rows + 3 * std::sqrt(rows) > boundary)
+            return FlashPipeline::ScatterOnly;
+        return FlashPipeline::ShortQueue;
     }
 
-    // Separate replicas affect tile sizing but not the logical workload.
+    // With more physical slots than workers, the small G1 tile cannot
+    // use the three-fragment replica pipeline. Keep the regular schedule.
+    if (!packed && groups > num_sms - kRegisterCopyBlocks &&
+        select_register_tile(rows, true).bm == kSmallRegisterTile.bm)
+        return FlashPipeline::Default;
     return routes >= 64 * masters ? FlashPipeline::LongQueue : FlashPipeline::Default;
 }
 
@@ -503,9 +535,9 @@ static CopyTile select_register_tile(int rows, bool many_tiles) {
     // With many independent tiles, keep the same number of M blocks as BM288.
     // With fewer tiles, leave extra headroom for expert load imbalance.
     const int blocks = many_tiles ? ceil_div(rows, kMaxRegisterBlockM)
-        : (rows + 0.5 * std::sqrt(rows) <= kMaxRegisterBlockM ? 1 : 2);
+        : (rows + flash_routing_margin(rows) <= kMaxRegisterBlockM ? 1 : 2);
     constexpr CopyTile candidates[] = {
-        {128, 256,  64, 64, 64, 4},
+        kSmallRegisterTile,
         {192, 256, 128, 48, 64, 3},
         {256, 256, 128, 64, 64, 3},
     };
@@ -566,9 +598,7 @@ static MegaMoEConfig get_register_pipeline_config(
     constexpr int block_m = scatter_pipeline::kBlockM;
     // The long queue overlaps writeback but keeps the default scale layout and M ordering.
     const bool overlap_scatter = long_queue || rows + 2 * std::sqrt(rows) <= 3 * block_m;
-    const auto l2 = make_warp_scatter_config(
-        {num_sms, block_m, 256, 128, 64, 64, 3, 0}, hidden, !long_queue, overlap_scatter);
-    return {l1, l2};
+    return {l1, make_warp_scatter_config(num_sms, hidden, !long_queue, overlap_scatter)};
 }
 
 inline TuningConfig tuning_config(const TuningWorkload& workload) {

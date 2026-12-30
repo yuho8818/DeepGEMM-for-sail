@@ -37,7 +37,8 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           int CopyLoadBudget = 16,
           bool L2OverlapPrologue = false,
           int L2PipelineSlots = 0,
-          bool RegisterPipeline = false, bool OverlapScatter = false, int NumSms = 0>
+          bool RegisterPipeline = false, bool OverlapScatter = false, int NumSms = 0,
+          bool ReduceOnArrival = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -172,7 +173,8 @@ struct MegaMoEMxfp4Kernel {
         RegisterPipeline && !kIsLinear1 ? 8 : 2, kRegisterActivation, kBalanceScatterTail>;
     struct Kernel {
         static constexpr bool kWaitByRank =
-            Ranks <= 32 && !HasReplicas && !(WarpPipeline && (RegisterPipeline || OverlapScatter));
+            Ranks <= 32 && !HasReplicas &&
+            (ReduceOnArrival || !(WarpPipeline && (RegisterPipeline || OverlapScatter)));
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -182,13 +184,13 @@ struct MegaMoEMxfp4Kernel {
         // Retain the original ABI when specializing the long-queue L2 dispatch.
         static constexpr bool kLongQueueL2 = !DG_MEGAMOE_SPLIT_SYNC && !kIsLinear1 &&
             !HasReplicas && !WideScatterOffset && WarpPipeline && OverlapScatter &&
-            !RegisterPipeline && !L2OverlapPrologue && kWarpPipelineSlots == 4 &&
+            !RegisterPipeline && !ReduceOnArrival && !L2OverlapPrologue && kWarpPipelineSlots == 4 &&
             Ranks == 8 && Groups == 52 && TopK == 6 && N == 5120 && K == 1152 &&
             BM == 128 && BN == 256 && BK == 128 && WM == 64 && WN == 64 && Stages == 3;
         using ThreeSlotL2 = MegaMoEMxfp4Kernel<N, K, BM, BN, BK, WM, WN, Groups, Stages, Ranks,
             Stage, CopyBlocks, KTilesPerFlag, TopK, ApplyClamp, WideScatterOffset, WarpPipeline,
             Activation, kHasLinearBeta, FastMath, HasReplicas, Routes, AdaptiveRows, CopyLoadBudget,
-            true, 3, false, false, NumSms>;
+            true, 3, false, false, NumSms, ReduceOnArrival>;
         static constexpr bool kSliceGeometry = !kIsLinear1 && !HasReplicas && !WideScatterOffset &&
             N == 5120 && K == 1152 && BM == 128 && BN == 256 && BK == 128 && WM == 64 && WN == 64 &&
             Stages == 3 && WarpPipeline && ScatterEpilogue::kPipelineSlots == 3;
