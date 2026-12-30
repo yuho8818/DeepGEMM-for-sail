@@ -86,6 +86,13 @@ def test_v41f_qkv_lora_packet_q_b(n, m):
     run_packet_case(m, n)
 
 
+@pytest.mark.parametrize("m,native_q8", [(4096, False), (4096, True), (4224, True), (4225, True)])
+def test_v41f_qkv_lora_packet_index_prefill(m, native_q8):
+    require_m890()
+    # Full tiles, a final half tile and the first masked 256-row tile.
+    run_packet_case(m, 36864, native_q8=native_q8)
+
+
 @pytest.mark.parametrize("general", [False, True])
 def test_v41f_qkv_lora_projected_split(general, monkeypatch):
     require_m890()

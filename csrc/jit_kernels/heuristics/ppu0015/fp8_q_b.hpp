@@ -31,16 +31,20 @@ inline Plan select_plan(int m, bool native_q8, bool split_index, bool aligned_ro
         : deep_gemm_int8::get_best_configs_ppu1v5(m, n, k, 1, num_sms, GemmType::Normal, 256);
     // Tile shape is independent of the number of persistent workers.
     // Up to 48 rows the general tile wins; 49..127 round to a WM32 grid.
-    const bool standalone_q8 = tuned && native_q8 && !split_index;
-    const bool full_q8 = standalone_q8 && m % 256 == 0;
+    // Keep the combined long-Prefill tuning local to its validated grid.
+    // Only Main Q uses vector RoPE; Indexer Q stays in plain BF16.
+    const bool index_prefill = split_index && m >= 4096 && num_sms == 39;
+    const bool tuned_q8 = tuned && native_q8 &&
+                          (!split_index || (index_prefill && aligned_rope));
+    const bool full_q8 = tuned_q8 && m % 256 == 0;
     // One masked S4 tile can reuse the M=256 tail prefetch without padding.
-    const bool aligned_q8 = !configs && standalone_q8 && aligned_rope;
+    const bool aligned_q8 = !configs && tuned_q8 && aligned_rope;
     // Above 128 rows a single masked tile is profitable up to the full tile.
     const bool partial_q8 = aligned_q8 && m > 128 && m < 256;
     // Leave at most 128 rows to the half-sized mainloop, so all 256-row
     // tiles in this specialization can use the unmasked epilogue.
     const bool short_tail = aligned_q8 && m > 512 && m % 256 != 0 && m % 256 <= 128;
-    const bool small_q8 = standalone_q8 && m > 48 && m < 128;
+    const bool small_q8 = tuned_q8 && m > 48 && m < 128;
     // Three 128-row tiles cover 384 rows; split output was tuned only through 256.
     const bool mid_q8 = tuned && native_q8 && !full_q8 && !partial_q8 &&
                         m > 128 && m <= (split_index ? 256 : 384);
@@ -93,14 +97,14 @@ inline Plan select_plan(int m, bool native_q8, bool split_index, bool aligned_ro
     // The full-tile scheduler excludes the last short Q8 tile. Key the JIT
     // by the guaranteed M grouping, so different lengths can reuse one kernel.
     int prefill_alignment = 0;
-    if (tuned && !configs && !split_index && use_prefetch_next &&
+    if (tuned && !configs && (!split_index || index_prefill) && use_prefetch_next &&
         m >= 2048 && (!native_q8 || aligned_q8)) {
         const int rows = short_tail ? m / bm : ceil_div(m, bm);
         prefill_alignment = rows % 2 == 0 ? 2 : 1;
     }
     // The packet layout and aligned angle loads are mandatory for vector RoPE.
     // Use the selected grid (including explicit overrides) for wave heuristics.
-    const bool vector_rope = native_q8 && packet && !split_index && aligned_rope;
+    const bool vector_rope = native_q8 && packet && (!split_index || prefill_alignment) && aligned_rope;
     const bool full_rows = use_prefetch_next && full_q8;
     const bool unroll_k = (full_rows && m >= 1024) ||
                           (use_prefetch_next && m > 384 && vector_rope);

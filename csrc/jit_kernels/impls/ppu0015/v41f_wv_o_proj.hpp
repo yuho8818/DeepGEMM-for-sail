@@ -148,23 +148,38 @@ inline void run_projection(const ProjectionPlan& plan, int m, int cus,
         const std::pair<torch::Tensor, torch::Tensor>& x,
         const std::pair<torch::Tensor, torch::Tensor>& wv_weight,
         const std::pair<torch::Tensor, torch::Tensor>& o_weight, const torch::Tensor& y) {
+    // Bound the intermediate and the kernel's 32-bit offsets. Twelve full
+    // 4096-row groups keep the steady-state prefill pipeline saturated.
+    constexpr int max_rows = 12 * 4096;
+    const int capacity = plan.o_schedule == OSchedule::Prefill ? std::min(m, max_rows) : m;
     // Each row has one BF16 maximum per Wv producer. Reserve two separate
     // 128-byte cache lines for the prefix and suffix readiness counters.
     const int columns = plan.register_wv ? 8192 / plan.wv.n : 8192;
     const int counter_slots = plan.o_schedule == OSchedule::RegisterPrefetch ? 128 : 0;
-    const auto workspace = at::empty({int64_t(m) * columns + counter_slots}, x.first.options().dtype(torch::kBFloat16));
+    const auto workspace = at::empty({int64_t(capacity) * columns + counter_slots}, x.first.options().dtype(torch::kBFloat16));
     // One warp consumes the full BF16 row before reusing its first half for FP8.
     const auto mid_fp8 = plan.o_schedule == OSchedule::Prefill ? workspace : at::empty({m, 8192}, x.first.options());
     // Publish each half on its own 128-byte cache line for both register slab plans.
     const bool slabs = plan.register_wv && (plan.o.m == 512 || plan.o_schedule == OSchedule::SplitRows);
     const int scale_rows = plan.o_schedule == OSchedule::OverlapRows ? ((m + 31) & ~31) + 32
-                                                                    : m + (slabs ? 64 : 0);
+                                                                    : capacity + (slabs ? 64 : 0);
     const auto mid_scale = at::empty({scale_rows, 1}, x.first.options().dtype(torch::kFloat32));
     ProjectionArgs args{plan, {dim3(cus), dim3(plan.threads), plan.smem}, m,
         x.first.data_ptr(), x.second.data_ptr<float>(),
         wv_weight.first.data_ptr(), wv_weight.second.data_ptr<float>(),
         o_weight.first.data_ptr(), o_weight.second.data_ptr<float>(), workspace.data_ptr(),
         mid_fp8.data_ptr(), mid_scale.data_ptr<float>(), y.data_ptr()};
+    int remaining = m;
+    while (remaining > capacity) {
+        // Leave more than 4K for the final launch so it uses the same plan.
+        args.m = remaining - capacity <= 4096 ? capacity - 4096 : capacity;
+        launch_projection(args, cus);
+        remaining -= args.m;
+        args.x = static_cast<const uint8_t*>(args.x) + int64_t(args.m) * 8 * 4096;
+        args.x_scale += args.m * 8;
+        args.y = static_cast<at::BFloat16*>(args.y) + args.m * 5120;
+    }
+    args.m = remaining;
     launch_projection(args, cus);
 }
 
