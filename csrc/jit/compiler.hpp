@@ -162,6 +162,19 @@ public:
         return get_ppu_arch() == AC_PPU0015 && use_reuse ? "-ppu-pref-mma-reuse=true" : "";
     }
 
+    // The packed B64 kernels use full tiles, clear their accumulators and
+    // fill every output vector. Avoid an extra register clearing prologue
+    // on these entry points only. Partial tiles retain the SDK workaround.
+    static bool needs_uninit_fix(const std::string& name) {
+        const bool packed = name == "fp8_dense_gemm_wi_b64_packed" || name == "ppu0015_fp8_gemm_nt_q_b_wi";
+        // Tuned MegaMHC kernels initialize their live accumulators explicitly.
+        const bool tuned_mhc = name == "ppu0015_mega_mhc_decode" || name == "ppu0015_mega_mhc_decode_shared_add" ||
+            name == "ppu0015_mega_mhc_fn_bf16" || name == "ppu0015_mega_mhc_large_tsm" ||
+            name == "ppu0015_mega_mhc_large_tsm_shared_add" || name == "ppu0015_mega_mhc_single" ||
+            name == "ppu0015_mega_mhc_single_shared_add";
+        return !packed && !tuned_mhc;
+    }
+
     static bool is_fp4_mqa_wide_dsa(const std::string& name) {
         return name == "ppu0015_attention_mqa_logits_fp4_dsa";
     }
@@ -188,6 +201,8 @@ public:
         // Include the applied fused BF16 policy so older cubins cannot bypass it.
         if (const auto option = bf16_gemm_comm_mma_reuse_flag(name); !option.empty())
             kernel_signature += "$$" + option;
+        if (get_ppu_arch() == AC_PPU0015 && !needs_uninit_fix(name))
+            kernel_signature += "$$-ppu-fix-uninit=false";
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, get_hex_digest(kernel_signature));
 
         // Hit the runtime cache
@@ -318,18 +333,17 @@ public:
         const bool is_mega_mhc_tuned =
             is_mega_mhc_decode_or_fn || is_mega_mhc_large_tsm || is_mega_mhc_single;
         if (get_ppu_arch() == AC_PPU0015) {
-            // Mega-mHC kernels explicitly initialize all live accumulators and
-            // predicated fragments; disabling -ppu-fix-uninit avoids redundant
-            // zero-init instructions inside tight split-K loops and prevents
-            // extra VGPR pressure / local spills at high occupancy.
-            per_kernel_flags = std::string(" -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
-                                           " -Xllvm -ppu-cg-to-kp1=true -Xllvm -ppu-fix-uninit=") +
-                               (is_mega_mhc_tuned ? "false" : "true");
+            per_kernel_flags = " -Xllvm -ppu-patch-fence-ppu=false -Xllvm -wno-loop-miss-transform"
+                               " -Xllvm -ppu-cg-to-kp1=true";
+            per_kernel_flags += needs_uninit_fix(name) ? " -Xllvm -ppu-fix-uninit=true"
+                                                        : " -Xllvm -ppu-fix-uninit=false";
             const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
             const bool use_warp_interleaving =
                 (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                 (name.find("fp8_deep_gemm") != std::string::npos) ||
                 (name == "ppu0015_fp8_blockwise_gemm_rs") ||
+                (name.find("fp8_dense_gemm_wi_b64") != std::string::npos) ||
+                (name == "ppu0015_fp8_gemm_nt_q_b_wi") ||
                 (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                 is_blockwise_scatter ||
                 (name.find("mqa_logits") != std::string::npos &&
@@ -476,7 +490,8 @@ public:
                     "--ppu-tuning-options=-ppu-patch-fence-ppu=false",
                     "--ppu-tuning-options=-wno-loop-miss-transform",
                     "--ppu-tuning-options=-ppu-cg-to-kp1=true",
-                    "--ppu-tuning-options=-ppu-fix-uninit=true",
+                    needs_uninit_fix(name) ? "--ppu-tuning-options=-ppu-fix-uninit=true"
+                                           : "--ppu-tuning-options=-ppu-fix-uninit=false",
                 });
 
                 const bool is_blockwise_scatter = name.find("fp8_blockwise_mega_moe_scatter") != std::string::npos;
@@ -484,6 +499,8 @@ public:
                     (name.find("fp8_grouped_deep_gemm") != std::string::npos) ||
                     (name.find("fp8_deep_gemm") != std::string::npos) ||
                     (name == "ppu0015_fp8_blockwise_gemm_rs") ||
+                (name.find("fp8_dense_gemm_wi_b64") != std::string::npos) ||
+                (name == "ppu0015_fp8_gemm_nt_q_b_wi") ||
                     (name.find("fp8_blockwise_mega_moe_dispatch_gemm1") != std::string::npos) ||
                     is_blockwise_scatter ||
                     (name.find("mqa_logits") != std::string::npos &&

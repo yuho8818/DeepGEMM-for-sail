@@ -12,6 +12,7 @@ struct Plan {
     int prefill_alignment;
     bool unroll_k, vector_rope;
     int prefetch_cols;
+    bool fixed_entry;
 };
 
 inline Plan select_plan(int m, bool native_q8, bool split_index, bool aligned_rope,
@@ -107,9 +108,11 @@ inline Plan select_plan(int m, bool native_q8, bool split_index, bool aligned_ro
     // complete wave. Otherwise keep the last tiles in the ordinary mainloop.
     const bool single_tile = use_prefetch_next && m <= 256 && vector_rope &&
                              num_blocks > ns && rem > 0 && rem * tail_factor <= ns;
+    // Only the dedicated entry maps three full waves of 39 workers and 22 half tiles.
+    const bool fixed_entry = aligned_q8 && m == 256 && ns == 39 && single_tile;
     return {{ns, bm, bn, bk, wm, wn, stages, smem}, dense_s2, packet, split_index_fallback,
             use_prefetch_next, tail_factor, full_rows, short_tail, prefill_alignment,
-            unroll_k, vector_rope, single_tile ? rem : 0};
+            unroll_k, vector_rope, single_tile ? rem : 0, fixed_entry};
 }
 
 } // namespace deep_gemm::q_b_detail

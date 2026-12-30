@@ -174,6 +174,9 @@ static void int8_bmm_impl(const torch::Tensor& a, const torch::Tensor& sfa,
         return;
     }
 
+    if (!configs && !c && is_ppu1v5_device() &&
+        try_b64_projection(a, sfa, b, sfb, d, groups, m, n, k, num_sms, expr))
+        return;
     const bool allow_stream_k = !c.has_value() && d.stride(2) == 1;
     const auto sched = deep_gemm_fp8_cutlass3::select_batched_a8w8_cutlass3_schedule(
         a.scalar_type(), groups, m, n, k, num_sms, configs, allow_stream_k);

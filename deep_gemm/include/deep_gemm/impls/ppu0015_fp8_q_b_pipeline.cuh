@@ -15,7 +15,12 @@ struct Pipeline {
     static constexpr bool WeightFirst = Alignment != 0 && Q8;
     static constexpr bool PrefillQ8 = Prefill && Q8;
     static constexpr bool FullQ8Prefill = PrefillQ8 && !Masked;
-    static constexpr bool Drain = Prefill || (Unroll && Rows == 256);
+#ifdef DG_B64_QB
+    static constexpr bool FixedEntry = true;
+#else
+    static constexpr bool FixedEntry = false;
+#endif
+    static constexpr bool Drain = Prefill || ((Unroll || FixedEntry) && Rows == 256);
     static constexpr bool DirectLoad = FullQ8Prefill, ReuseBarrier = Prefill;
     static constexpr int FixedK = FullQ8Prefill ? 1280 : 0;
     static constexpr int InitialStages = Prefill ? 4 : 2;

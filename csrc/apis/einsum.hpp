@@ -1,5 +1,7 @@
 #pragma once
 
+#include <c10/core/DeviceGuard.h>
+#include "../jit_kernels/impls/ppu0015/b64_projection.hpp"
 #include "../utils/compatibility.hpp"
 #include "../utils/layout.hpp"
 #include <torch/extension.h>
@@ -149,7 +151,55 @@ void fp8_einsum(const std::string& expr,
 
 }
 
+// This opt-in interface takes the blocked weights produced by
+// prepare_b64_projection_weights. Ordinary NK weights keep the existing API.
+inline void fp8_decode_projection(const std::pair<torch::Tensor, torch::Tensor>& a,
+                                  const std::pair<torch::Tensor, torch::Tensor>& b,
+                                  const torch::Tensor& out) {
+    const auto& [x, sx] = a;
+    const auto& [w, sw] = b;
+    for (const auto* t : {&x, &sx, &w, &sw, &out}) {
+        TORCH_CHECK(t->is_cuda() && t->device() == x.device() && t->is_contiguous(),
+                    "B64 projection requires contiguous tensors on one PPU");
+        if (t != &out)
+            TORCH_CHECK(!out.is_alias_of(*t), "B64 projection output must have separate storage");
+    }
+    const c10::DeviceGuard guard(x.device());
+    TORCH_CHECK(sx.scalar_type() == torch::kFloat && sw.scalar_type() == torch::kFloat,
+                "B64 projection requires FP32 row and channel scales");
+    using Shape = std::vector<int64_t>;
+    const bool grouped = w.sizes() == Shape({8, 4, 32, 256, 128});
+    const bool w13 = w.sizes() == Shape({36, 40, 128, 128});
+    TORCH_CHECK(grouped || w13 || w.sizes() == Shape({18, 5120, 128}) ||
+                w.sizes() == Shape({64, 5120, 128}), "Invalid packed B64 projection weight shape");
+    const int n = grouped ? 1024 : w13 ? 4608 : 5120;
+    const int k = grouped ? 4096 : w13 ? 5120 : int(w.size(0)) * 128;
+    TORCH_CHECK(x.dim() >= 1, "Expected a row dimension");
+    const int64_t m = x.size(0);
+    TORCH_CHECK(supports_decode_projection(m, k),
+                "Unsupported packed projection row count");
+    TORCH_CHECK(x.sizes() == (grouped ? Shape{m, 8, k} : Shape{m, k}) &&
+                sx.sizes() == (grouped ? Shape{m, 8, 1} : Shape{m, 1}) &&
+                sw.sizes() == (grouped ? Shape{8, n, 1} : Shape{n, 1}) &&
+                out.sizes() == (grouped ? Shape{m, 8, n} : Shape{m, n}),
+                "B64 projection input, scales or output do not match the weight");
+    auto layout = [grouped](const torch::Tensor& t) { return grouped ? t.transpose(0, 1) : t; };
+    TORCH_CHECK(try_b64_projection(layout(x), layout(sx), w, sw, layout(out), grouped ? 8 : 1,
+                                  int(m), n, k, device_runtime->get_num_sms(),
+                                  grouped ? "bhr,hdr->bhd" : "", true),
+                "B64 projection needs a 39-CU ZW-M890P, aligned FP8 E4M3FN inputs and BF16 output");
+}
+
+inline void fp8_b64_projection(const std::pair<torch::Tensor, torch::Tensor>& a,
+                              const std::pair<torch::Tensor, torch::Tensor>& b,
+                              const torch::Tensor& out) {
+    TORCH_CHECK(a.first.dim() && a.first.size(0) == 256, "Expected 256 rows");
+    fp8_decode_projection(a, b, out);
+}
+
 static void register_apis(pybind11::module_& m) {
+    m.def("fp8_decode_projection", &fp8_decode_projection, py::arg("a"), py::arg("b"), py::arg("out"));
+    m.def("fp8_b64_projection", &fp8_b64_projection, py::arg("a"), py::arg("b"), py::arg("out"));
     m.def("fp8_einsum", &fp8_einsum, py::arg("expr"), py::arg("a"), py::arg("b"),
           py::arg("d"), py::arg("c") = std::nullopt, py::arg("recipe") = std::make_tuple(1, 128, 128));
     m.def("int8_einsum", &int8_einsum, py::arg("expr"), py::arg("a"), py::arg("b"),
