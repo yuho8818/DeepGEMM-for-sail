@@ -722,7 +722,7 @@ template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
           int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, bool ForceSlices>
 __device__ __forceinline__ void mega_moe_l2_body(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
-                              layout::SymBuffer<Ranks> scatter_buffer, MegaMoEReduceParams reduce,
+                              const layout::SymBuffer<Ranks>& scatter_buffer, MegaMoEReduceParams reduce,
                               MegaMoEReplicaWeights replicas, char* smem) {
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
