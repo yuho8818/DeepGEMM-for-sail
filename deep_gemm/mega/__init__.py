@@ -329,8 +329,12 @@ def fp4_fp4_mega_moe(
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
     verify_batch_size: int = 0,
+    global_num_tokens: Optional[int] = None,
 ) -> None:
     """Run W4A4 MegaMoE on the staged workspace inputs.
+
+    global_num_tokens is the EP-wide input count before top-k routing. It
+    only affects tile selection. Dispatch and combine still use local rows.
 
     verify_batch_size is the common target-verify graph tier on every EP rank.
     Leave it zero for eager, ordinary decode, prefill and draft calls.
@@ -378,7 +382,7 @@ def fp4_fp4_mega_moe(
         tuple(recipe), activation, activation_clamp, fast_math,
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
-        sym_buffer.staging_config, verify_batch_size)
+        sym_buffer.staging_config, verify_batch_size, global_num_tokens)
 
 
 def int8_int8_mega_moe(
@@ -573,8 +577,11 @@ def fp8_fp8_mega_moe(
     activation_alpha: Optional[float] = None,
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
+    global_num_tokens: Optional[int] = None,
 ) -> None:
     """Complete FP8 MoE; scales follow sym_buffer.quantization, output is BF16.
+
+    global_num_tokens follows the same EP-wide tiling contract as fp4_fp4_mega_moe.
 
     Original routing weights are applied exactly once in combine. The C++
     implementation runs dispatch, GEMM1/activation/quantization, GEMM2/scatter,
@@ -596,7 +603,7 @@ def fp8_fp8_mega_moe(
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
         activation, activation_clamp, fast_math, activation_alpha,
         l1_weights_replicas, l2_weights_replicas, sym_buffer.quantization,
-        situ_beta, situ_linear_beta, sym_buffer.staging_config,
+        situ_beta, situ_linear_beta, sym_buffer.staging_config, global_num_tokens,
     )
 
 
@@ -615,8 +622,11 @@ def bf16_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
+    global_num_tokens: Optional[int] = None,
 ) -> None:
     """Complete BF16 x MXFP4 MoE with BF16 output in original token order.
+
+    global_num_tokens follows the same EP-wide tiling contract as fp4_fp4_mega_moe.
 
     SiTU parameters follow fp4_fp4_mega_moe; situ_linear_beta=None disables
     the up-branch softcap. situ_beta must be positive and finite.
@@ -634,7 +644,7 @@ def bf16_fp4_mega_moe(
         sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
         activation, activation_clamp, fast_math, situ_beta, situ_linear_beta,
-        l1_weights_replicas, l2_weights_replicas, activation_alpha, sym_buffer.staging_config,
+        l1_weights_replicas, l2_weights_replicas, activation_alpha, sym_buffer.staging_config, global_num_tokens,
     )
 
 
@@ -672,11 +682,13 @@ def fp8_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
+    global_num_tokens: Optional[int] = None,
 ) -> None:
     """Complete E4M3 x MXFP4 MoE, applying routing weights once in combine.
 
     SiTU and OAI parameters follow fp4_fp4_mega_moe. situ_linear_beta=None
     disables the up softcap; activation_alpha applies only to OAI.
+    global_num_tokens follows the same EP-wide tiling contract as fp4_fp4_mega_moe.
     """
     if not isinstance(sym_buffer, SymmBuffer) or sym_buffer.mma_type != 'fp8xfp4':
         raise TypeError("fp8_fp4_mega_moe requires SymmBuffer(mma_type='fp8xfp4')")
@@ -690,4 +702,4 @@ def fp8_fp4_mega_moe(
         sym_buffer.buffer, sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
         activation, activation_clamp, fast_math, situ_beta, situ_linear_beta, activation_alpha,
-        l1_weights_replicas, l2_weights_replicas, sym_buffer.staging_config)
+        l1_weights_replicas, l2_weights_replicas, sym_buffer.staging_config, global_num_tokens)

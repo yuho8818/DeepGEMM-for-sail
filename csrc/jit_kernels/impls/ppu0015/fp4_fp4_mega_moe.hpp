@@ -439,7 +439,8 @@ static void ppu0015_fp4_fp4_mega_moe(
     int rank_idx, int num_max_tokens_per_rank,
     int num_experts_per_rank, int num_tokens, int num_topk, int hidden, int intermediate_hidden,
     float activation_clamp, int expected_m, GatedActivation activation,
-    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math, int verify_batch_size) {
+    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math, int verify_batch_size,
+    int tuning_tokens) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto& phase_cfg = mega_moe_phase_state();
     const int phase = phase_cfg.phase;
@@ -462,9 +463,10 @@ static void ppu0015_fp4_fp4_mega_moe(
             mega_buffer.copy_ready.bytes / int64_t(sizeof(uint32_t)) &&
         fused_tile_fits(verify_config.l1, num_ranks, num_experts_per_rank);
     // Split execution keeps its original workspace and launch budget.
+    // Use the EP average only for tile selection. Dispatch and reduction use local rows.
     const auto pipeline = !fused_verify && phase == 0 && !split_sync && activation == GatedActivation::SwiGLU
         ? select_flash_pipeline(num_experts_per_rank, l1_weights.size(0), num_topk,
-                                hidden, intermediate_hidden, num_tokens, full_sms,
+                                hidden, intermediate_hidden, tuning_tokens, full_sms,
                                 num_ranks, num_max_tokens_per_rank)
         : FlashPipeline::Default;
     const bool register_tiles = pipeline == FlashPipeline::ShortQueue || pipeline == FlashPipeline::LongQueue;
@@ -474,7 +476,7 @@ static void ppu0015_fp4_fp4_mega_moe(
                                        l1_replicas.weights != nullptr, pipeline)
         : get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
                               hidden, intermediate_hidden, expected_m, full_sms,
-                              num_tokens, num_topk, activation);
+                              tuning_tokens, num_topk, activation);
     const auto& l1_config = config.l1;
     // Reuse the G1 pipeline on the regular BM64 tile without changing copy or scatter.
     const bool register_pipeline = register_tiles ||
