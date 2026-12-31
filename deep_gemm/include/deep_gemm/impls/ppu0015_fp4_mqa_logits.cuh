@@ -585,31 +585,37 @@ public:
                     sf_desc.dim_w = WARP_M;
                     sf_desc.dim_h = full_batch ? kBatchKV : 1;
                     sf_desc.stride_w = full_batch ? BLOCK_KV : WARP_M;
-                    #pragma unroll
-                    for (uint32_t i = 0; i < (kBalanceOutputTiles ? 1u : kBatchKV); ++i) {
-                        const uint32_t s = kBalanceOutputTiles ? copy_slot : i;
-                        const uint32_t row_off = base_row + s * BLOCK_KV;
-                        if ((full_batch || row_off < kv_end) && (!kStagger || batch_kv_idx || s < first_width)) {
-                            if constexpr (kGroupedKV) {
-                                // Keep both tensor bases invariant. AIU zero-pads the final
-                                // partial panel at kv_end, including a non-aligned row end.
-                                k_desc.dim_h = kv_end;
-                                sf_desc.dim_w = kv_end;
-                                sf_desc.stride_w = (kv_end + 3u) & ~3u;
-                                LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf, sf_desc, row_off, 0);
-                                LoadKPanel::copy(dst_k + s * kPanelKStageStride, params.ptr_k, k_desc, 0, row_off);
-                            } else {
-                                if (!full_batch)
+                    if (full_batch) {
+                        #pragma unroll
+                        for (uint32_t s = 0; s < kBatchKV; ++s) {
+                            const uint32_t row_off = base_row + s * BLOCK_KV;
+                            LoadKPanel::copy(dst_k + s * kPanelKStageStride,
+                                             params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
+                        }
+                        LoadSFBatch::copy(dst_sf, params.k_sf + base_row, sf_desc, 0, 0);
+                    } else {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < (kBalanceOutputTiles ? 1u : kBatchKV); ++i) {
+                            const uint32_t s = kBalanceOutputTiles ? copy_slot : i;
+                            const uint32_t row_off = base_row + s * BLOCK_KV;
+                            if (row_off < kv_end && (!kStagger || batch_kv_idx || s < first_width)) {
+                                if constexpr (kGroupedKV) {
+                                    // Keep both tensor bases invariant. AIU zero-pads the final
+                                    // partial panel at kv_end, including a non-aligned row end.
+                                    k_desc.dim_h = kv_end;
+                                    sf_desc.dim_w = kv_end;
+                                    sf_desc.stride_w = (kv_end + 3u) & ~3u;
+                                    LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf, sf_desc, row_off, 0);
+                                    LoadKPanel::copy(dst_k + s * kPanelKStageStride, params.ptr_k, k_desc, 0, row_off);
+                                } else {
                                     k_desc.dim_h = sf_desc.dim_w = min(static_cast<uint32_t>(WARP_M), kv_end - row_off);
-                                LoadKPanel::copy(dst_k + s * kPanelKStageStride,
-                                                 params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
-                                if (!full_batch)
+                                    LoadKPanel::copy(dst_k + s * kPanelKStageStride,
+                                                     params.ptr_k + static_cast<size_t>(row_off) * BLOCK_K, k_desc, 0, 0);
                                     LoadSFPanel::copy(dst_sf + s * WARP_M, params.k_sf + row_off, sf_desc, 0, 0);
+                                }
                             }
                         }
                     }
-                    if (full_batch)
-                        LoadSFBatch::copy(dst_sf, params.k_sf + base_row, sf_desc, 0, 0);
                 }
                 cp_async_fence();
             };
